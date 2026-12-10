@@ -156,7 +156,28 @@ alter table public.reservation_resources
 -- -------------------------------------------------------------
 -- 5. reservations.provision_status: 旧値を正規化して CHECK
 --    正: queued / provisioning / provisioned / deprovisioning / deprovisioned / failed
+--
+--    注意: 既存の CHECK（旧語彙のみ許可）が残っていると、'provisioned' への
+--    書き換えが 23514 で弾かれる。値の書き換えより先に必ず外す。
 -- -------------------------------------------------------------
+
+-- 5-1. provision_status に関する既存 CHECK をすべて外す
+do $$
+declare
+  c record;
+begin
+  for c in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.reservations'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%provision_status%'
+  loop
+    execute format('alter table public.reservations drop constraint %I', c.conname);
+  end loop;
+end $$;
+
+-- 5-2. 旧値を正規化
 update public.reservations
   set provision_status = case
     when gcp_instance_name is not null then 'provisioned'
@@ -167,25 +188,19 @@ update public.reservations
 update public.reservations set provision_status = 'failed'         where provision_status = 'error';
 update public.reservations set provision_status = 'deprovisioning' where provision_status = 'stopping';
 update public.reservations set provision_status = 'deprovisioned'  where provision_status = 'deleted';
+-- 旧値 'none' は未払い出しを意味するので null に寄せる（新 CHECK は null を許可）
+update public.reservations set provision_status = null            where provision_status = 'none';
 
-do $$
-begin
-  if not exists (
-    select 1 from pg_constraint
-    where conrelid = 'public.reservations'::regclass
-      and conname = 'reservations_provision_status_check'
-  ) then
-    alter table public.reservations
-      add constraint reservations_provision_status_check
-      check (
-        provision_status is null
-        or provision_status in (
-          'queued', 'provisioning', 'provisioned',
-          'deprovisioning', 'deprovisioned', 'failed'
-        )
-      );
-  end if;
-end $$;
+-- 5-3. 新しい CHECK を付ける
+alter table public.reservations
+  add constraint reservations_provision_status_check
+  check (
+    provision_status is null
+    or provision_status in (
+      'queued', 'provisioning', 'provisioned',
+      'deprovisioning', 'deprovisioned', 'failed'
+    )
+  );
 
 -- -------------------------------------------------------------
 -- 6. 確認クエリ
