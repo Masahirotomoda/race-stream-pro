@@ -272,7 +272,9 @@ http.createServer(async (req, res) => {
   const { method, url } = req;
   console.log(`[req] ${method} ${url}`);
   try {
-    if (url === "/healthz") return json(res, 200, { ok: true });
+    // NOTE: Cloud Run の前段は "/healthz" を横取りして Google の 404 を返すため、
+    // 監視・CI からは "/health" を使う（"/healthz" は互換のため残す）
+    if (url === "/health" || url === "/healthz") return json(res, 200, { ok: true });
 
     if (method === "GET" && url === "/status") {
       const status = await getInstanceStatus();
