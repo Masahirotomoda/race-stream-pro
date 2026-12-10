@@ -249,9 +249,9 @@ export default function AdminDashboardPage() {
 
         <Card title="Provision 状態（ready率）">
           <div style={{ fontSize: 14 }}>
-            ready {byProv.ready ?? 0} / queued {byProv.queued ?? 0} / running {byProv.running ?? 0} / failed {byProv.failed ?? 0}
+            provisioned {byProv.provisioned ?? 0} / provisioning {byProv.provisioning ?? 0} / queued {byProv.queued ?? 0} / failed {byProv.failed ?? 0}
           </div>
-          <Bar value={fmt(byProv.ready)} max={reservationsTotal} />
+          <Bar value={fmt(byProv.provisioned)} max={reservationsTotal} />
           <div style={{ fontSize: 12, color: "rgba(255,255,255,0.7)", marginTop: 6 }}>
             readyRate: {stats?.reservations?.readyRatePercent ?? 0}%
           </div>

@@ -8,19 +8,115 @@ import {
   sendCancelledEmail,
   sendTimeChangedEmail,
 } from "@/app/lib/email";
+import { normalizeProvisionStatus } from "@/app/lib/vm/provision-status";
+import { isVmPlanKey } from "@/app/lib/vm/plan";
+import { shouldEnqueueProvision, type ReservationForVm } from "@/app/lib/vm/scheduling";
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
+/**
+ * 確定時に provision ジョブを積む。
+ * - VM プラン以外は何もしない
+ * - すでに queued 以降（provisioning / provisioned / deprovisioning）ならスキップ
+ * - 同一 action の active ジョブがあればスキップ（DB の一意インデックスでも防ぐ）
+ */
+async function enqueueProvisionJob(
+  admin: ReturnType<typeof createAdminClient>,
+  reservationId: string
+): Promise<string | null> {
+  const { data } = await admin
+    .from("reservations")
+    .select("id, status, plan_key, end_at, provision_status")
+    .eq("id", reservationId)
+    .maybeSingle();
 
-async function enqueueProvisionJob(admin: ReturnType<typeof createAdminClient>, reservationId: string) {
-  // provision_status を queued にして job を追加
-  await admin.from("reservations").update({ provision_status: "queued" }).eq("id", reservationId);
-  await admin.from("provisioning_jobs").insert({
-    reservation_id: reservationId,
-    action: "provision",
-    status: "queued",
-    run_at: new Date().toISOString(),
-  });
+  const reservation = data as ReservationForVm | null;
+  if (!reservation || !shouldEnqueueProvision(reservation, new Date())) return null;
+
+  const { data: active } = await admin
+    .from("provisioning_jobs")
+    .select("id")
+    .eq("reservation_id", reservationId)
+    .eq("action", "provision")
+    .in("status", ["queued", "running"])
+    .limit(1);
+  if (active && active.length > 0) return active[0].id;
+
+  const { data: job, error } = await admin
+    .from("provisioning_jobs")
+    .insert({
+      reservation_id: reservationId,
+      action: "provision",
+      status: "queued",
+      run_at: new Date().toISOString(),
+    })
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    // 23505 = 一意インデックス（同時実行）
+    if (error.code === "23505") return null;
+    throw new Error(error.message);
+  }
+
+  await admin
+    .from("reservations")
+    .update({ provision_status: "queued" })
+    .eq("id", reservationId);
+
+  return job?.id ?? null;
+}
+
+/**
+ * キャンセル時に deprovision ジョブを積む。
+ * すでに削除済み / 削除中なら何もしない。
+ */
+async function enqueueDeprovisionJob(
+  admin: ReturnType<typeof createAdminClient>,
+  reservationId: string
+): Promise<string | null> {
+  const { data } = await admin
+    .from("reservations")
+    .select("id, plan_key, provision_status")
+    .eq("id", reservationId)
+    .maybeSingle();
+
+  const state = normalizeProvisionStatus(data?.provision_status);
+  const planKey = data?.plan_key as string | undefined;
+  if (!planKey || !isVmPlanKey(planKey)) return null;
+  if (state === null || state === "deprovisioned" || state === "deprovisioning") return null;
+
+  const { data: active } = await admin
+    .from("provisioning_jobs")
+    .select("id")
+    .eq("reservation_id", reservationId)
+    .eq("action", "deprovision")
+    .in("status", ["queued", "running"])
+    .limit(1);
+  if (active && active.length > 0) return active[0].id;
+
+  const { data: job, error } = await admin
+    .from("provisioning_jobs")
+    .insert({
+      reservation_id: reservationId,
+      action: "deprovision",
+      status: "queued",
+      run_at: new Date().toISOString(),
+    })
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === "23505") return null;
+    throw new Error(error.message);
+  }
+
+  await admin
+    .from("reservations")
+    .update({ provision_status: "deprovisioning" })
+    .eq("id", reservationId);
+
+  return job?.id ?? null;
 }
 
 async function getUser() {
@@ -108,11 +204,14 @@ export async function PUT(
     console.error("[email] 送信エラー（更新は完了済み）:", emailErr);
   }
 
-    // confirmed になったらプロビジョニング開始（1.A）
+    // confirmed なら払い出し、cancelled なら削除をジョブに積む（二重投入はしない）
   try {
     if ((body?.status ?? null) === "confirmed") {
-      await enqueueProvisionJob(admin, id);
-      console.log("[provision] enqueued (PUT)", id);
+      const jobId = await enqueueProvisionJob(admin, id);
+      console.log("[provision] enqueued (PUT)", id, jobId ?? "skipped");
+    } else if ((body?.status ?? null) === "cancelled") {
+      const jobId = await enqueueDeprovisionJob(admin, id);
+      console.log("[deprovision] enqueued (PUT)", id, jobId ?? "skipped");
     }
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e)
@@ -176,11 +275,14 @@ export async function PATCH(
     console.error("[email] 送信エラー（更新は完了済み）:", emailErr);
   }
 
-    // confirmed になったらプロビジョニング開始（1.A）
+    // confirmed なら払い出し、cancelled なら削除をジョブに積む（二重投入はしない）
   try {
     if (status === "confirmed") {
-      await enqueueProvisionJob(admin, id);
-      console.log("[provision] enqueued (PATCH)", id);
+      const jobId = await enqueueProvisionJob(admin, id);
+      console.log("[provision] enqueued (PATCH)", id, jobId ?? "skipped");
+    } else if (status === "cancelled") {
+      const jobId = await enqueueDeprovisionJob(admin, id);
+      console.log("[deprovision] enqueued (PATCH)", id, jobId ?? "skipped");
     }
   } catch (e: unknown) {
     console.error("[provision] enqueue failed (PATCH)", errMsg(e));

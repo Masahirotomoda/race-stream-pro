@@ -9,7 +9,8 @@
 - 予約が確定すると、カメラ台数分の SRT 接続情報を発行し、Resend でメール送信する。
 - 配信は自前の MediaMTX（GCE）で受ける。MediaMTX は SRT 接続時に HTTP 認証で
   `apps/web` の `/api/mediamtx-auth` に問い合わせ、予約とパスフレーズを照合する。
-- `srt_obs` の予約では、開始時刻に合わせて GCE 上の Windows OBS VM を起動し、終了後に停止する。
+- `srt_obs` の予約では、開始に合わせてゴールデンイメージのスナップショットから GCE の Windows OBS VM を作成し、
+  終了後（およびキャンセル時）に VM・ディスク・スナップショットを削除する。
 - β ユーザーは `profiles.beta_approved` で制御している。
 
 ## システム構成
@@ -20,6 +21,7 @@
 | DB / Auth | Supabase（Postgres + Auth） | Supabase マネージド |
 | VM 払い出し制御 | `apps/vm-control`（Node の素の HTTP、GCP Compute API を操作） | Cloud Run `rsp-vm-control`（`--no-allow-unauthenticated`） |
 | 払い出しジョブ実行 | Cloud Scheduler → `apps/web/app/api/cron/vm-provisioner` | Cloud Run `rsp-web` |
+| 孤児リソース突合 | Cloud Scheduler（夜間）→ `apps/web/app/api/cron/vm-reconcile` | Cloud Run `rsp-web` |
 | 配信 | MediaMTX（`srt.beql.jp:20000`、HTTP 認証） | GCE `mcpsrt-01` |
 | メール | Resend（`beql.jp`、SPF / DKIM 設定済み） | Resend |
 | GCP プロジェクト | `livestreaming-430703`（ゾーン `asia-northeast1-c`） | GCP |
@@ -37,17 +39,31 @@ OBS / Larix ── SRT ──> MediaMTX ── HTTP 認証 ──> rsp-web /api/
 
 ```
 apps/web/          Next.js アプリ（画面 + API Route Handlers）
-apps/vm-control/   VM の起動・停止・払い出しを行う Cloud Run サービス
+apps/web/app/lib/vm/  払い出しの純粋ロジック（プラン判定・状態遷移・暗号化・孤児判定）
+apps/web/tests/vm/    上記のユニットテスト（vitest）
+apps/vm-control/   GCP Compute API を操作する Cloud Run サービス
 _src/supabase/     Supabase のマイグレーション SQL
 _src/test/         モックの vm-control（ローカル確認用）
+docs/              運用手順書（Phase 1 の migration / IAM / デプロイ）
 .github/workflows/ デプロイ（deploy-web / deploy-vm-control）と CI
 ```
 
-### VM 払い出しの正となる実装
+### VM 払い出しの経路（1 本）
 
-**VM 払い出しの正となる実装は `apps/vm-control` + Cloud Scheduler（`/api/cron/vm-provisioner`）である。**
-`apps/web/worker/provisioner.mjs` は旧実装で、現在の払い出し経路からは呼ばれていない。新しい挙動を足す場合は
-`apps/vm-control` と cron 側を直すこと。
+**払い出し・削除の正となる経路は `Cloud Scheduler → /api/cron/vm-provisioner → rsp-vm-control → GCE` の 1 本だけ。**
+
+- 予約が `confirmed` になると `provisioning_jobs` に `provision` ジョブが入る（`queued`）。
+- cron（5 分おき）がジョブを `running` → `succeeded` / `failed` に進める。予約の `provision_status` を
+  書くのはこの cron だけで、`rsp-vm-control` は GCP の作成・削除に専念する。
+- 終了時刻＋猶予を過ぎた予約、またはキャンセルされた予約は cron が `deprovision` ジョブを積む。
+- 夜間の `/api/cron/vm-reconcile` がラベル `source=rsp-rental` の GCE リソースを棚卸しし、
+  対応する予約が無いものを削除する。
+- 旧 worker（`apps/web/worker/provisioner.mjs`）は Phase 1 で削除した。新しい挙動は
+  `apps/web/app/lib/vm/` と cron / `apps/vm-control` に足すこと。
+
+ジョブ status は `queued` / `running` / `succeeded` / `failed`、予約の `provision_status` は
+`queued` / `provisioning` / `provisioned` / `deprovisioning` / `deprovisioned` / `failed`（+ null）。
+詳しい適用手順は `docs/phase1-vm-provisioning.md` を参照。
 
 ## ローカル起動
 
@@ -67,17 +83,18 @@ npm run dev
 # → http://localhost:3000
 ```
 
-型チェックと本番ビルド（CI と同じコマンド）:
+型チェック・テスト・本番ビルド（CI と同じコマンド）:
 
 ```bash
 npx tsc --noEmit
+npm test
 npm run build
 ```
 
 `next build` は `NEXT_PUBLIC_SUPABASE_URL` と `NEXT_PUBLIC_SUPABASE_ANON_KEY` が未設定でも通るが、
 ダミー値を入れておくとビルド時の警告を避けられる。
 
-Docker Compose で web + worker（旧実装）をまとめて動かす場合:
+Docker Compose で web を動かす場合:
 
 ```bash
 cp .env.example .env   # リポジトリ直下
@@ -85,6 +102,7 @@ docker compose up
 ```
 
 `_src/test/mock-vm-control/server.js` を使うと、GCP を触らずに払い出しの流れを確認できる。
+`VM_CONTROL_URL=http://localhost:8081` にすると、cron からの呼び出しは ID トークン無しで通る。
 
 ## デプロイ
 
@@ -108,8 +126,8 @@ docker compose up
 デプロイ後の Cloud Scheduler は `/api/cron/vm-provisioner` を `Authorization: Bearer $CRON_SECRET` 付きで
 5 分おきに呼ぶ設定になっている（Scheduler 側はリポジトリ外の設定）。
 
-CI（`.github/workflows/ci.yml`）は PR と `main` への push で `npm ci` → `npx tsc --noEmit` → `next build` を実行する。
-Supabase の値はダミーでよい。
+CI（`.github/workflows/ci.yml`）は PR と `main` への push で `npm ci` → `npx tsc --noEmit` → `npm test` → `next build`
+を実行する。Supabase の値はダミーでよい。
 
 ## 環境変数一覧
 
@@ -125,9 +143,14 @@ Supabase の値はダミーでよい。
 | `ADMIN_EMAILS` | ○ | 管理者とみなすメールアドレス（カンマ区切り） |
 | `RESEND_API_KEY` | ○ | Resend の API キー |
 | `FROM_EMAIL` | ○ | 送信元アドレス（例 `noreply@beql.jp`） |
-| `VM_CONTROL_URL` | ○ | `rsp-vm-control` の URL |
+| `VM_CONTROL_URL` | ○ | `rsp-vm-control` の URL（ID トークンの audience にもなる） |
+| `VM_CONTROL_AUTH` | – | `id_token` / `none`。未指定なら本番は id_token、localhost は none |
 | `CRON_SECRET` | ○ | cron エンドポイントの Bearer トークン |
-| `OBS_VM_DEFAULT_PASSWORD` | – | OBS VM の初期 RDP パスワード |
+| `OBS_VM_DEFAULT_PASSWORD` | – | OBS VM の初期 RDP パスワード（DB には暗号化して保存） |
+| `RDP_ENC_KEY` | ○ | RDP パスワードの暗号化鍵（32 バイト hex/base64）。Secret Manager `rdp-enc-key` |
+| `VM_DEPROVISION_GRACE_MINUTES` | – | 終了後 VM を残す猶予（既定 15 分） |
+| `VM_RECONCILE_MIN_AGE_MINUTES` | – | 夜間突合で削除しない最低経過時間（既定 120 分） |
+| `VM_JOB_MAX_ATTEMPTS` | – | 同一ジョブの最大試行回数（既定 3） |
 | `MEDIAMTX_API_URL` | – | MediaMTX の Control API URL（`/api/srt-status` 用） |
 | `SRT_PUBLIC_HOST` | – | 案内する SRT ホスト（例 `srt.beql.jp`） |
 | `SRT_ALLOW_BEFORE_MINUTES` | – | 開始何分前から SRT 接続を許可するか（既定 5） |
@@ -156,5 +179,6 @@ Cloud Run の環境変数として設定する。
 ## 補足
 
 - Supabase のテーブル定義（`reservations` / `plans` / `profiles` など）は `_src/supabase/` の SQL を参照。
+  払い出し関連は `migration_vm_provision.sql` → `migration_vm_provision_phase1.sql` の順に適用する。
 - 決済（Stripe 等）は未実装。
 - `.env`、`.env.local`、`*.bak`、ビルド成果物は `.gitignore` 済み。

@@ -1,14 +1,25 @@
 import { NextResponse } from "next/server";
+import { createClient } from "@/app/lib/supabase/server";
 import { createAdminClient } from "@/app/lib/supabase/admin-client";
+import { isAdmin } from "@/app/lib/admin";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 /**
  * GET /api/admin/vms/jobs
  * プロビジョニングジョブのログ一覧を返す（管理者向け）
  */
 export async function GET() {
-  const supabase = createAdminClient();
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user || !isAdmin(user.email)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
 
-  const { data: jobs, error } = await supabase
+  const admin = createAdminClient();
+
+  const { data: jobs, error } = await admin
     .from("provisioning_jobs")
     .select(
       "id, reservation_id, action, status, attempts, last_error, created_at, updated_at"

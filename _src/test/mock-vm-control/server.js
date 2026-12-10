@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * mock-vm-control/server.js
- * GCP Compute API を叩かないローカルテスト用モックサーバー
+ * GCP Compute API を叩かないローカル確認用モックサーバー
  * Port: 8081
  *
  * 使い方:
@@ -11,6 +11,8 @@
  *   PORT=8081          (デフォルト)
  *   MOCK_DELAY_MS=500  (擬似遅延 ms)
  *   MOCK_FAIL_RATE=0   (0.0〜1.0 でエラー率を設定)
+ *
+ * 本物の apps/vm-control/server.js と同じレスポンス形（snake_case）を返す。
  */
 
 import http from "node:http";
@@ -27,10 +29,7 @@ function sleep(ms) {
 }
 
 function maybeError() {
-  if (MOCK_FAIL_RATE > 0 && Math.random() < MOCK_FAIL_RATE) {
-    return true;
-  }
-  return false;
+  return MOCK_FAIL_RATE > 0 && Math.random() < MOCK_FAIL_RATE;
 }
 
 function readBody(req) {
@@ -57,6 +56,15 @@ function sendJSON(res, status, body) {
   res.end(json);
 }
 
+function resourceNames(reservationId) {
+  const short = String(reservationId).replace(/-/g, "").slice(0, 8).toLowerCase();
+  return {
+    vmName: `obs-rental-${short}`,
+    diskName: `obs-rental-disk-${short}`,
+    snapshotName: `obs-rental-snap-${short}`,
+  };
+}
+
 async function handleProvision(req, res) {
   const body = await readBody(req);
   const { reservation_id } = body;
@@ -71,24 +79,40 @@ async function handleProvision(req, res) {
     return sendJSON(res, 500, { error: "Mock: GCP API error (simulated)" });
   }
 
-  const vmName = `obs-mock-${reservation_id.slice(0, 8)}`;
+  const { vmName } = resourceNames(reservation_id);
   const rdpHost = "10.0.0.100";
-  const rdpPort = 3389;
+
+  const existing = vmStore.get(reservation_id);
+  if (existing) {
+    return sendJSON(res, 200, {
+      ok: true,
+      reservation_id,
+      action: "already_exists",
+      vm_name: existing.vm_name,
+      ip: existing.rdp_host,
+      rdp_host: existing.rdp_host,
+      rdp_port: 3389,
+      status: "RUNNING",
+    });
+  }
 
   vmStore.set(reservation_id, {
     vm_name: vmName,
     rdp_host: rdpHost,
-    rdp_port: rdpPort,
+    rdp_port: 3389,
     status: "RUNNING",
-    provisioned_at: new Date().toISOString(),
+    creationTimestamp: new Date().toISOString(),
   });
-
   console.log(`[provision] ✅ ${vmName} created for reservation ${reservation_id}`);
 
   return sendJSON(res, 200, {
+    ok: true,
+    reservation_id,
+    action: "provisioned",
     vm_name: vmName,
+    ip: rdpHost,
     rdp_host: rdpHost,
-    rdp_port: rdpPort,
+    rdp_port: 3389,
     status: "RUNNING",
   });
 }
@@ -107,26 +131,61 @@ async function handleDeprovision(req, res) {
     return sendJSON(res, 500, { error: "Mock: GCP delete error (simulated)" });
   }
 
+  const names = resourceNames(reservation_id);
   const vm = vmStore.get(reservation_id);
   if (!vm) {
-    // 既に削除済みでも 200 を返す（冪等性）
     console.log(`[deprovision] ⚠️  No VM found for ${reservation_id} (already deleted?)`);
-    return sendJSON(res, 200, { message: "VM not found (already deleted or never provisioned)" });
+    return sendJSON(res, 200, {
+      ok: true,
+      reservation_id,
+      action: "deprovisioned",
+      vm_name: names.vmName,
+      disk_name: names.diskName,
+      snapshot_name: names.snapshotName,
+    });
   }
 
   vmStore.delete(reservation_id);
   console.log(`[deprovision] ✅ ${vm.vm_name} deleted for reservation ${reservation_id}`);
 
-  return sendJSON(res, 200, { message: "VM deleted", vm_name: vm.vm_name });
+  return sendJSON(res, 200, {
+    ok: true,
+    reservation_id,
+    action: "deprovisioned",
+    vm_name: vm.vm_name,
+    disk_name: names.diskName,
+    snapshot_name: names.snapshotName,
+  });
 }
 
 function handleHealthz(_req, res) {
   sendJSON(res, 200, { status: "ok", vms: vmStore.size });
 }
 
+function handleRentalResources(_req, res) {
+  const vms = [...vmStore.values()].map((vm) => ({
+    name: vm.vm_name,
+    status: vm.status,
+    creationTimestamp: vm.creationTimestamp,
+    ip: vm.rdp_host,
+  }));
+  sendJSON(res, 200, { ok: true, vms, disks: [], snapshots: [] });
+}
+
+async function handleCleanup(req, res) {
+  const body = await readBody(req);
+  const deleted = { vms: [], disks: [], snapshots: [] };
+  for (const name of body.vms ?? []) {
+    for (const [reservationId, vm] of vmStore.entries()) {
+      if (vm.vm_name === name) vmStore.delete(reservationId);
+    }
+    deleted.vms.push(name);
+  }
+  sendJSON(res, 200, { ok: true, deleted, errors: [] });
+}
+
 function handleMockVms(_req, res) {
-  const vms = Object.fromEntries(vmStore.entries());
-  sendJSON(res, 200, { vms });
+  sendJSON(res, 200, { vms: Object.fromEntries(vmStore.entries()) });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -138,6 +197,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/deprovision") {
       return await handleDeprovision(req, res);
+    }
+    if (req.method === "GET" && url.pathname === "/rental-resources") {
+      return handleRentalResources(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/cleanup") {
+      return await handleCleanup(req, res);
     }
     if (req.method === "GET" && url.pathname === "/healthz") {
       return handleHealthz(req, res);
@@ -154,20 +219,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`
-┌─────────────────────────────────────────────────┐
-│  Mock VM Control Server                         │
-│  http://localhost:${PORT}                          │
-│                                                 │
-│  Endpoints:                                     │
-│    POST /provision     → VM起動（モック）         │
-│    POST /deprovision   → VM削除（モック）         │
-│    GET  /healthz       → ヘルスチェック           │
-│    GET  /mock/vms      → 現在のVM一覧             │
-│                                                 │
-│  Settings:                                      │
-│    MOCK_DELAY_MS = ${MOCK_DELAY_MS}ms                        │
-│    MOCK_FAIL_RATE = ${MOCK_FAIL_RATE}                          │
-└─────────────────────────────────────────────────┘
-`);
+  console.log(`[mock-vm-control] listening on http://localhost:${PORT} (delay=${MOCK_DELAY_MS}ms, fail=${MOCK_FAIL_RATE})`);
 });

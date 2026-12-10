@@ -2,5 +2,3 @@ node_modules
 .next
 .git
 Dockerfile
-Dockerfile.worker
-worker/*.bak*

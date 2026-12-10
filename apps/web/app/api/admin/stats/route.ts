@@ -7,7 +7,14 @@ import { createAdminClient } from "@/app/lib/supabase/admin-client";
 export const runtime = "nodejs";
 
 const RES_STATUSES = ["pending", "confirmed", "cancelled"] as const;
-const PROV_STATUSES = ["none", "queued", "running", "ready", "failed"] as const;
+const PROV_STATUSES = [
+  "queued",
+  "provisioning",
+  "provisioned",
+  "deprovisioning",
+  "deprovisioned",
+  "failed",
+] as const;
 const JOB_STATUSES = ["queued", "running", "succeeded", "failed"] as const;
 
 async function countExact(admin: any, table: string, filters: Array<[string, string, any]> = []) {
@@ -18,6 +25,7 @@ async function countExact(admin: any, table: string, filters: Array<[string, str
     else if (op === "lt") q = q.lt(col, val);
     else if (op === "gt") q = q.gt(col, val);
     else if (op === "not_is") q = q.not(col, "is", val);
+    else if (op === "is_null") q = q.is(col, null);
   }
 
   const { count, error } = await q;
@@ -81,8 +89,11 @@ export async function GET() {
 
   // 予約 status 別（DBの生値）
   const byStatusP = Promise.all(RES_STATUSES.map(async (s) => [s, await countExact(admin, "reservations", [["eq", "status", s]])] as const));
-  // 予約 provision_status 別
-  const byProvP = Promise.all(PROV_STATUSES.map(async (s) => [s, await countExact(admin, "reservations", [["eq", "provision_status", s]])] as const));
+  // 予約 provision_status 別（null は none として数える）
+  const byProvP = Promise.all([
+    (async () => ["none", await countExact(admin, "reservations", [["is_null", "provision_status", null]])] as const)(),
+    ...PROV_STATUSES.map(async (s) => [s, await countExact(admin, "reservations", [["eq", "provision_status", s]])] as const),
+  ]);
   // ジョブ status 別
   const byJobP = Promise.all(JOB_STATUSES.map(async (s) => [s, await countExact(admin, "provisioning_jobs", [["eq", "status", s]])] as const));
 
@@ -177,7 +188,7 @@ export async function GET() {
   const byJobObj = Object.fromEntries(byJob);
 
   const revenueYen = (revenueRows.data ?? []).reduce((sum: number, r: any) => sum + (Number(r.total_price) || 0), 0);
-  const readyCount = byProvObj.ready ?? 0;
+  const readyCount = byProvObj.provisioned ?? 0;
   const readyRate = reservationsTotal > 0 ? Math.round((readyCount / reservationsTotal) * 1000) / 10 : 0;
 
   return NextResponse.json({
