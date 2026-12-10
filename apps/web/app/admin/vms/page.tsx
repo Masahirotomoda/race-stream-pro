@@ -15,6 +15,8 @@ interface VmReservation {
   windows_obs: {
     rdp_host?: string;
     rdp_port?: number;
+    username?: string;
+    rdp_password?: string | null;
   } | null;
 }
 
@@ -35,13 +37,19 @@ const STATUS_BADGE: Record<string, Badge> = {
   queued: { color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
   running: { color: "#60a5fa", bg: "rgba(96,165,250,0.12)" },
   succeeded: { color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
+  failed: { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
+  // 旧データ
   error: { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
 };
 
 const PROVISION_BADGE: Record<string, Badge> = {
-  provisioned: { color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
+  queued: { color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
   provisioning: { color: "#60a5fa", bg: "rgba(96,165,250,0.12)" },
+  provisioned: { color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
+  deprovisioning: { color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
   deprovisioned: { color: "#9ca3af", bg: "rgba(156,163,175,0.12)" },
+  failed: { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
+  // 旧データ
   error: { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
 };
 
@@ -179,7 +187,7 @@ export default function AdminVmsPage() {
               <table style={table}>
                 <thead>
                   <tr style={{ borderBottom: "1px solid #1e1e1e" }}>
-                    {["予約 ID", "予約ステータス", "VM ステータス", "GCP インスタンス", "RDP ホスト", "開始", "終了", "操作"].map((h) => (
+                    {["予約 ID", "予約ステータス", "VM ステータス", "GCP インスタンス", "RDP 接続先", "開始", "終了", "操作"].map((h) => (
                       <th key={h} style={th}>{h}</th>
                     ))}
                   </tr>
@@ -209,7 +217,17 @@ export default function AdminVmsPage() {
                       </td>
                       <td style={{ ...td, ...mono }}>
                         {r.windows_obs?.rdp_host ? (
-                          <>{r.windows_obs.rdp_host}:{r.windows_obs.rdp_port ?? 3389}</>
+                          <>
+                            {r.windows_obs.rdp_host}:{r.windows_obs.rdp_port ?? 3389}
+                            {r.windows_obs.username ? ` (${r.windows_obs.username})` : ""}
+                            {r.windows_obs.rdp_password ? (
+                              <>
+                                {" "}
+                                <span style={{ color: "#666" }}>/ pw:</span>{" "}
+                                <span style={{ color: "#ccc" }}>{r.windows_obs.rdp_password}</span>
+                              </>
+                            ) : null}
+                          </>
                         ) : (
                           <span style={{ color: "#444" }}>—</span>
                         )}

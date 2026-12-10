@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import { isVmPlanKey } from "@/app/lib/vm/plan";
 
 // ─── 型定義 ────────────────────────────────────────────────────
 interface SrtItem {
@@ -22,7 +23,6 @@ interface WinData {
   rdp_host?: string;
   rdp_port?: number;
   username?: string;
-  password?: string;
 }
 
 interface ProvisionStatusResponse {
@@ -34,6 +34,7 @@ interface ProvisionStatusResponse {
   rdp_host:         string | null;
   rdp_port:         number | null;
   username:         string | null;
+  rdp_password:     string | null;
 }
 
 interface Props {
@@ -385,16 +386,18 @@ function SendEmailForm({
 }
 
 // ─── RDP 接続情報 ────────────────────────────────────────────────
-function RdpInstructions({ rdpHost, rdpPort, username }: { rdpHost: string; rdpPort: number; username: string }) {
+function RdpInstructions({ rdpHost, rdpPort, username, password }: { rdpHost: string; rdpPort: number; username: string; password: string | null }) {
+  const rows = [
+    { label: "ホスト", value: `${rdpHost}:${rdpPort}`, copy: `${rdpHost}:${rdpPort}` },
+    { label: "ユーザー名", value: username, copy: username },
+    ...(password ? [{ label: "パスワード", value: password, copy: password }] : []),
+  ];
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ background: "#1a1a24", border: "1px solid #457b9d44", borderRadius: 10, padding: "16px 20px" }}>
         <div style={{ fontWeight: 700, color: "#4895ef", marginBottom: 12 }}>RDP 接続情報</div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {[
-            { label: "ホスト", value: `${rdpHost}:${rdpPort}`, copy: `${rdpHost}:${rdpPort}` },
-            { label: "ユーザー名", value: username, copy: username },
-          ].map(({ label, value, copy }) => (
+          {rows.map(({ label, value, copy }) => (
             <div key={label} style={{ display: "grid", gridTemplateColumns: "90px 1fr", gap: 6, alignItems: "center" }}>
               <span style={{ fontSize: 12, color: "#888" }}>{label}</span>
               <div style={{ display: "flex", alignItems: "center", background: "#0f0f18", border: "1px solid #2e2e40", borderRadius: 5, padding: "5px 10px", fontFamily: "monospace", fontSize: 12, justifyContent: "space-between" }}>
@@ -403,10 +406,12 @@ function RdpInstructions({ rdpHost, rdpPort, username }: { rdpHost: string; rdpP
               </div>
             </div>
           ))}
-          <div style={{ display: "grid", gridTemplateColumns: "90px 1fr", gap: 6, alignItems: "center" }}>
-            <span style={{ fontSize: 12, color: "#888" }}>パスワード</span>
-            <span style={{ fontSize: 12, color: "#666" }}>※ 予約確認メールに記載</span>
-          </div>
+          {!password && (
+            <div style={{ display: "grid", gridTemplateColumns: "90px 1fr", gap: 6, alignItems: "center" }}>
+              <span style={{ fontSize: 12, color: "#888" }}>パスワード</span>
+              <span style={{ fontSize: 12, color: "#666" }}>※ 予約確認メールに記載</span>
+            </div>
+          )}
         </div>
       </div>
       <div style={{ background: "#1a1a24", border: "1px solid #2e2e40", borderRadius: 10, padding: "14px 18px" }}>
@@ -428,7 +433,7 @@ function PollingStatus({ jobStatus, jobError, jobAttempts }: { jobStatus: string
   const statusMap: Record<string, { icon: string; text: string; color: string }> = {
     queued:  { icon: "⏳", text: "VM の起動準備中...",   color: "#f59e0b" },
     running: { icon: "🔄", text: "VM を起動しています...", color: "#4895ef" },
-    error:   { icon: "❌", text: "VM の起動に失敗しました", color: "#f87171" },
+    failed:  { icon: "❌", text: "VM の起動に失敗しました", color: "#f87171" },
   };
   const info = jobStatus ? statusMap[jobStatus] : null;
   return (
@@ -449,7 +454,7 @@ function PollingStatus({ jobStatus, jobError, jobAttempts }: { jobStatus: string
 
 // ─── メイン コンポーネント ───────────────────────────────────────
 export default function ConnectionInfoPanel({ reservationId, srt, win, provisionStatus, planKey }: Props) {
-  const isObsPlan = planKey === "windows_obs";
+  const isObsPlan = isVmPlanKey(planKey);
 
   const [polledStatus, setPolledStatus] = useState<ProvisionStatusResponse | null>(null);
   const [pollingError, setPollingError] = useState<string | null>(null);
@@ -476,6 +481,7 @@ export default function ConnectionInfoPanel({ reservationId, srt, win, provision
   const rdpHost              = polledStatus?.rdp_host ?? win?.rdp_host ?? null;
   const rdpPort              = polledStatus?.rdp_port ?? win?.rdp_port ?? 3389;
   const username             = polledStatus?.username ?? win?.username ?? "obsadmin";
+  const rdpPassword          = polledStatus?.rdp_password ?? null;
   const currentProvisionStatus = polledStatus?.provision_status ?? provisionStatus;
   const jobStatus            = polledStatus?.job_status ?? null;
   const jobError             = polledStatus?.job_error ?? null;
@@ -537,7 +543,7 @@ export default function ConnectionInfoPanel({ reservationId, srt, win, provision
           )}
 
           {rdpHost && currentProvisionStatus === "provisioned" && (
-            <RdpInstructions rdpHost={rdpHost} rdpPort={rdpPort} username={username} />
+            <RdpInstructions rdpHost={rdpHost} rdpPort={rdpPort} username={username} password={rdpPassword} />
           )}
 
           {!rdpHost && currentProvisionStatus !== "provisioned" && jobStatus === null && (

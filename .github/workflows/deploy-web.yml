@@ -73,12 +73,14 @@ jobs:
             --min-instances=0
             --max-instances=5
             --concurrency=80
-            --timeout=60
+            --timeout=900
             --service-account=rsp-github-actions@livestreaming-430703.iam.gserviceaccount.com
           env_vars: >-
             NODE_ENV=production,
             VM_CONTROL_URL=https://rsp-vm-control-gowrs6p7wa-an.a.run.app,
             ADMIN_EMAILS=rspadm@beql.jp
+          secrets: >-
+            RDP_ENC_KEY=rdp-enc-key:latest
 
       - name: Show result
         run: |

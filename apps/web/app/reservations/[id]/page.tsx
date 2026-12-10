@@ -61,7 +61,15 @@ export default async function ReservationDetailPage({
   const byKind = new Map<string, any>();
   (resources ?? []).forEach((x: any) => byKind.set(x.kind, x.data));
   const srt = byKind.get("srt");
-  const win = byKind.get("windows_obs");
+  // パスワード等の機密値はクライアントに渡さない（表示は provision-status API 経由）
+  const winData = byKind.get("windows_obs");
+  const win = winData
+    ? {
+        rdp_host: winData.rdp_host ?? null,
+        rdp_port: winData.rdp_port ?? null,
+        username: winData.username ?? null,
+      }
+    : null;
 
 
   const s = STATUS_CONFIG[r.status] ?? { label: r.status, color: "#bbb", bg: "#1a1a1a" };

@@ -1,15 +1,27 @@
 import { NextResponse } from "next/server";
+import { createClient } from "@/app/lib/supabase/server";
 import { createAdminClient } from "@/app/lib/supabase/admin-client";
+import { isAdmin } from "@/app/lib/admin";
+import { decryptRdpPassword } from "@/app/lib/vm/rdp";
+import { VM_RESOURCE_KIND, vmPlanKeysForQuery } from "@/app/lib/vm/plan";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 /**
  * GET /api/admin/vms
- * windows_obs プランの予約一覧と VM 稼働状況を返す
+ * VM プランの予約一覧と稼働状況。RDP パスワードは管理者にだけ復号して返す。
  */
 export async function GET() {
-  const supabase = createAdminClient();
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user || !isAdmin(user.email)) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
 
-  // windows_obs プランの予約を取得
-  const { data: reservations, error: resErr } = await supabase
+  const admin = createAdminClient();
+
+  const { data: reservations, error: resErr } = await admin
     .from("reservations")
     .select(`
       id,
@@ -22,7 +34,7 @@ export async function GET() {
       end_at,
       user_id
     `)
-    .eq("plan_key", "windows_obs")
+    .in("plan_key", vmPlanKeysForQuery())
     .order("start_at", { ascending: false })
     .limit(50);
 
@@ -31,22 +43,31 @@ export async function GET() {
     return NextResponse.json({ error: "DB error" }, { status: 500 });
   }
 
-  // 各予約の RDP 接続情報を取得
   const reservationIds = (reservations ?? []).map((r) => r.id);
-  let resourceMap: Record<string, { rdp_host?: string; rdp_port?: number }> = {};
+  const resourceMap: Record<
+    string,
+    { rdp_host?: string; rdp_port?: number; username?: string; rdp_password?: string | null }
+  > = {};
 
   if (reservationIds.length > 0) {
-    const { data: resources } = await supabase
+    const { data: resources } = await admin
       .from("reservation_resources")
       .select("reservation_id, data")
       .in("reservation_id", reservationIds)
-      .eq("kind", "windows_obs");
+      .eq("kind", VM_RESOURCE_KIND);
 
     for (const r of resources ?? []) {
-      const d = r.data as { rdp_host?: string; rdp_port?: number };
+      const d = r.data as {
+        rdp_host?: string;
+        rdp_port?: number;
+        username?: string;
+        password_enc?: string;
+      } | null;
       resourceMap[r.reservation_id] = {
         rdp_host: d?.rdp_host,
         rdp_port: d?.rdp_port,
+        username: d?.username,
+        rdp_password: decryptRdpPassword(d?.password_enc),
       };
     }
   }

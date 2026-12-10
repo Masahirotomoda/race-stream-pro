@@ -94,7 +94,7 @@ jobs:
           TOKEN=$(gcloud auth print-identity-token \
             --audiences="${{ steps.deploy.outputs.url }}" 2>/dev/null || echo "")
           if [ -n "$TOKEN" ]; then
-            curl -sS "${{ steps.deploy.outputs.url }}/healthz" \
+            curl -sS "${{ steps.deploy.outputs.url }}/health" \
               -H "Authorization: Bearer $TOKEN" | python3 -m json.tool || true
           else
             echo "  (token 取得スキップ)"
