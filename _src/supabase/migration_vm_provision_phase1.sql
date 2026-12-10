@@ -188,8 +188,17 @@ update public.reservations
 update public.reservations set provision_status = 'failed'         where provision_status = 'error';
 update public.reservations set provision_status = 'deprovisioning' where provision_status = 'stopping';
 update public.reservations set provision_status = 'deprovisioned'  where provision_status = 'deleted';
--- 旧値 'none' は未払い出しを意味するので null に寄せる（新 CHECK は null を許可）
-update public.reservations set provision_status = null            where provision_status = 'none';
+-- 上記で拾いきれない旧値（'none' など）も、VM が紐づいていれば failed、無ければ null に寄せる
+update public.reservations
+  set provision_status = case
+    when gcp_instance_name is not null then 'failed'
+    else null
+  end
+where provision_status is not null
+  and provision_status not in (
+    'queued', 'provisioning', 'provisioned',
+    'deprovisioning', 'deprovisioned', 'failed'
+  );
 
 -- 5-3. 新しい CHECK を付ける
 alter table public.reservations
