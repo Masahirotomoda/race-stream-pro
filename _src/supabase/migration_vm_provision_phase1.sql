@@ -161,6 +161,12 @@ alter table public.reservation_resources
 --    書き換えが 23514 で弾かれる。値の書き換えより先に必ず外す。
 -- -------------------------------------------------------------
 
+-- 5-0. 列の制約をコードの前提（null = 未払い出し）に合わせる
+--      既存DBでは NOT NULL / DEFAULT 'none' が付いていることがあり、
+--      そのままだと null への正規化も、'none' 以外の値の INSERT もできない。
+alter table public.reservations alter column provision_status drop not null;
+alter table public.reservations alter column provision_status drop default;
+
 -- 5-1. provision_status に関する既存 CHECK をすべて外す
 do $$
 declare
