@@ -99,7 +99,8 @@ async function createSnapshot(snapshotName) {
     `${diskPath(bootDiskName)}/createSnapshot`, "POST",
     { name: snapshotName, description: `RSP rental snapshot from ${GOLDEN_INSTANCE}`, labels: { source: RENTAL_LABEL } }
   );
-  await waitForZoneOp(op.name);
+  // createSnapshot はグローバル オペレーションを返す（ゾーンの operations を引くと404になる）
+  await waitForGlobalOp(op.name);
   console.log(`[snapshot] done: ${snapshotName}`);
 }
 
