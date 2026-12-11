@@ -40,11 +40,13 @@ OBS / Larix ── SRT ──> MediaMTX ── HTTP 認証 ──> rsp-web /api/
 ```
 apps/web/          Next.js アプリ（画面 + API Route Handlers）
 apps/web/app/lib/vm/  払い出しの純粋ロジック（プラン判定・状態遷移・暗号化・孤児判定）
-apps/web/tests/vm/    上記のユニットテスト（vitest）
+apps/web/app/lib/srt/ SRT パス名の生成・解析と認証の索引引き
+apps/web/app/lib/i18n/ 画面・メールの文言（ja / en / de / fr）
+apps/web/tests/       ユニットテスト（vitest）
 apps/vm-control/   GCP Compute API を操作する Cloud Run サービス
 _src/supabase/     Supabase のマイグレーション SQL
 _src/test/         モックの vm-control（ローカル確認用）
-docs/              運用手順書（Phase 1 の migration / IAM / デプロイ）
+docs/              運用手順書（Phase 1 の migration / IAM / デプロイ、Phase 2 の SRT 索引と画面）
 .github/workflows/ デプロイ（deploy-web / deploy-vm-control）と CI
 ```
 
@@ -179,6 +181,8 @@ Cloud Run の環境変数として設定する。
 ## 補足
 
 - Supabase のテーブル定義（`reservations` / `plans` / `profiles` など）は `_src/supabase/` の SQL を参照。
-  払い出し関連は `migration_vm_provision.sql` → `migration_vm_provision_phase1.sql` の順に適用する。
+  払い出し関連は `migration_vm_provision.sql` → `migration_vm_provision_phase1.sql`、
+  SRT 認証の索引は続けて `migration_srt_path_index.sql` の順に適用する
+  （索引はアプリのデプロイより先。詳細は `docs/phase2-user-experience.md`）。
 - 決済（Stripe 等）は未実装。
 - `.env`、`.env.local`、`*.bak`、ビルド成果物は `.gitignore` 済み。

@@ -4,6 +4,7 @@ import { createAdminClient } from "@/app/lib/supabase/admin-client";
 import { isAdmin } from "@/app/lib/admin";
 import { decryptRdpPassword } from "@/app/lib/vm/rdp";
 import { VM_RESOURCE_KIND } from "@/app/lib/vm/plan";
+import { DEFAULT_MAX_PROVISION_ATTEMPTS } from "@/app/lib/vm/status-view";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -42,13 +43,19 @@ export async function GET(
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const { data: job } = await admin
+  const userIsAdmin = isAdmin(user.email);
+  const { data: jobs } = await admin
     .from("provisioning_jobs")
-    .select("status, last_error, attempts")
+    .select("id, action, status, last_error, attempts, created_at, updated_at, run_at")
     .eq("reservation_id", id)
     .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(10);
+
+  // 表示に使うのは provision の最新ジョブ。無ければ最新のジョブ。
+  const job =
+    (jobs ?? []).find((j) => j.action === "provision") ?? (jobs ?? [])[0] ?? null;
+  const activeJob =
+    (jobs ?? []).find((j) => j.status === "queued" || j.status === "running") ?? null;
 
   const { data: resource } = await admin
     .from("reservation_resources")
@@ -71,8 +78,19 @@ export async function GET(
     provision_status: reservation.provision_status,
     plan_key: reservation.plan_key,
     job_status: job?.status ?? null,
-    job_error: job?.last_error ?? null,
+    // 失敗の詳細は管理者だけに返す（利用者にはサポート案内のみ）
+    job_error: userIsAdmin ? job?.last_error ?? null : null,
     job_attempts: job?.attempts ?? 0,
+    job_max_attempts: DEFAULT_MAX_PROVISION_ATTEMPTS,
+    // 経過時間の表示に使う（現在のジョブが積まれた時刻）
+    job_created_at: job?.created_at ?? null,
+    // 再実行で queued に戻した場合は run_at が新しい（経過時間はこちらを優先）
+    job_run_at: job?.run_at ?? null,
+    job_updated_at: job?.updated_at ?? null,
+    is_admin: userIsAdmin,
+    active_job: activeJob
+      ? { id: activeJob.id, action: activeJob.action, status: activeJob.status }
+      : null,
     rdp_host: rdpData?.rdp_host ?? null,
     rdp_port: rdpData?.rdp_port ?? null,
     username: rdpData?.username ?? null,

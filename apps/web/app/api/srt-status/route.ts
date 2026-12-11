@@ -39,6 +39,24 @@ export async function GET(req: NextRequest) {
       // Supabase エラーは無視してフォールスルー
     }
   }
+  // 予約が発行したパス名（srt_paths）を正とする。索引が無い場合は
+  // 予約IDの接尾辞で拾う従来のヒューリスティックにフォールバックする。
+  const expectedCameras = new Map<string, number>();
+  if (reservationId) {
+    try {
+      const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+      const { data } = await supabase
+        .from("srt_paths")
+        .select("path, camera_index")
+        .eq("reservation_id", reservationId);
+      for (const row of (data ?? []) as Array<{ path: string; camera_index: number }>) {
+        if (row?.path) expectedCameras.set(row.path, row.camera_index);
+      }
+    } catch (_) {
+      // 索引が読めなくても下のフォールバックで動く
+    }
+  }
+
   const suffix = reservationId ? `-${reservationId.slice(0, 8)}` : "";
   try {
     const [pathsRes, srtRes] = await Promise.all([
@@ -50,7 +68,10 @@ export async function GET(req: NextRequest) {
     const allPaths = pathsData.items ?? [];
     const allSrtConns = srtData.items ?? [];
     let camPaths = allPaths;
-    if (suffix) {
+    if (expectedCameras.size > 0) {
+      const matched = allPaths.filter((p: any) => expectedCameras.has(p.name));
+      camPaths = matched.length > 0 ? matched : allPaths;
+    } else if (suffix) {
       const suffixed = allPaths.filter((p: any) => p.name.endsWith(suffix));
       if (suffixed.length > 0) {
         camPaths = suffixed;
@@ -70,7 +91,9 @@ export async function GET(req: NextRequest) {
     });
     const cameras = camPaths.map((path: any) => {
       const conn = srtByPath.get(path.name);
-      const camNum = parseInt(path.name.replace(/^cam(\d+)-.*/, "$1") ?? "0");
+      const camNum =
+        expectedCameras.get(path.name) ??
+        parseInt(path.name.replace(/^cam(\d+)-.*/, "$1") ?? "0");
       const lostPct = conn?.pktReceivedTotal && conn?.pktLostTotal
         ? ((conn.pktLostTotal / (conn.pktReceivedTotal + conn.pktLostTotal)) * 100).toFixed(2)
         : null;
