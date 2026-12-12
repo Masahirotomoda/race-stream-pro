@@ -49,7 +49,9 @@ end $$;
 -- -------------------------------------------------------------
 alter table public.reservations add column if not exists stripe_checkout_session_id text;
 alter table public.reservations add column if not exists stripe_payment_intent_id text;
-alter table public.reservations add column if not exists payment_status text;
+-- default を付けて追加する: 追加〜backfill〜not null の間に旧リビジョンが insert しても
+-- payment_status が NULL にならず、set not null が文全体ロールバックで失敗しない。
+alter table public.reservations add column if not exists payment_status text default 'unpaid';
 alter table public.reservations add column if not exists paid_at timestamptz;
 alter table public.reservations add column if not exists amount_paid integer;
 alter table public.reservations add column if not exists stripe_receipt_url text;
@@ -88,10 +90,12 @@ alter table public.reservations
   check (payment_status in ('unpaid', 'paid', 'refunded', 'failed'));
 
 -- 1-4. 索引
--- 未払いの自動キャンセル（cron）用
+-- 未払いの自動キャンセル（cron）用。カード決済に失敗したまま（failed）も枠を手放す対象。
+-- 条件が変わったので、既存の部分インデックスがあれば作り直す。
+drop index if exists public.idx_reservations_unpaid;
 create index if not exists idx_reservations_unpaid
   on public.reservations (created_at)
-  where status = 'pending' and payment_status = 'unpaid';
+  where status = 'pending' and payment_status in ('unpaid', 'failed');
 
 -- 同じ Stripe セッション / PaymentIntent が複数予約に付かないようにする
 create unique index if not exists uq_reservations_checkout_session
@@ -110,14 +114,42 @@ create table if not exists public.stripe_payment_events (
   event_id       text primary key,
   type           text not null,
   reservation_id uuid references public.reservations(id) on delete set null,
-  received_at    timestamptz not null default now()
+  status         text not null default 'received',
+  received_at    timestamptz not null default now(),
+  processed_at   timestamptz
 );
 
+-- 既存テーブル（status 列が無い版を適用済みの環境）にも足せるようにする
+alter table public.stripe_payment_events
+  add column if not exists status text not null default 'received';
+alter table public.stripe_payment_events
+  add column if not exists processed_at timestamptz;
+
+-- 未処理（received）のまま残ったイベントは、Stripe の再送で再適用する対象。
+-- received 以外の値は許可しない。
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'stripe_payment_events_status_check'
+      and conrelid = 'public.stripe_payment_events'::regclass
+  ) then
+    alter table public.stripe_payment_events
+      add constraint stripe_payment_events_status_check
+      check (status in ('received', 'processed'));
+  end if;
+end $$;
+
 comment on table public.stripe_payment_events is
-  'Stripe webhook の処理済みイベント。event_id の主キーで二重処理を防ぐ。';
+  'Stripe webhook の処理済みイベント。event_id の主キーで二重処理を防ぎ、status=received のまま残った行は再適用する。';
 
 create index if not exists idx_stripe_payment_events_reservation
   on public.stripe_payment_events (reservation_id);
+
+-- 「claim したまま落ちた」行の再適用判定用
+create index if not exists idx_stripe_payment_events_unprocessed
+  on public.stripe_payment_events (received_at)
+  where status = 'received';
 
 alter table public.stripe_payment_events enable row level security;
 
