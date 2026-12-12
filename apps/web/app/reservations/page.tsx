@@ -2,6 +2,7 @@ import { createServerClient } from "@supabase/ssr";
 import LogoutButton from "@/app/components/LogoutButton";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { isReservationEnded } from "@/app/lib/reservations/ended";
 
 export const dynamic = "force-dynamic";
 
@@ -81,9 +82,10 @@ export default async function ReservationsPage() {
               const planName = r.plans?.name ?? r.plan_key;
               const start = new Date(r.start_at);
               const end = new Date(r.end_at);
+              const ended = isReservationEnded(r);
               return (
-                <div key={r.id} style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", transition: "border-color 0.15s" }}>
-                  <div style={{ height: 2, background: `linear-gradient(90deg, ${planColor}, transparent)` }} />
+                <div key={r.id} style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", transition: "border-color 0.15s", opacity: ended ? 0.45 : 1 }}>
+                  <div style={{ height: 2, background: `linear-gradient(90deg, ${planColor}, transparent)`, opacity: ended ? 0.5 : 1 }} />
                   <div style={{ padding: "16px 20px", display: "flex", alignItems: "center", gap: 16 }}>
                     {/* Date block */}
                     <div style={{ textAlign: "center", background: "#1a1a1a", border: "1px solid #2a2a2a", borderRadius: 8, padding: "8px 12px", minWidth: 48, flexShrink: 0 }}>
@@ -97,11 +99,14 @@ export default async function ReservationsPage() {
                     {/* Info */}
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 15, fontWeight: 700, color: "hsl(var(--foreground))", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.name}</span>
+                        <span style={{ fontSize: 15, fontWeight: 700, color: ended ? "#9ca3af" : "hsl(var(--foreground))", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.name}</span>
                       </div>
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                         <span style={{ fontSize: 13, fontWeight: 700, color: planColor, border: `1px solid ${planColor}44`, borderRadius: 4, padding: "2px 8px" }}>{planName}</span>
                         <span style={{ fontSize: 13, fontWeight: 700, color: s.color, background: s.bg, border: `1px solid ${s.color}44`, borderRadius: 4, padding: "2px 8px" }}>{s.label}</span>
+                        {ended && (
+                          <span style={{ fontSize: 12, fontWeight: 700, color: "#9ca3af", border: "1px solid #3a3a3a", borderRadius: 4, padding: "2px 8px" }}>終了</span>
+                        )}
                         <span style={{ fontSize: 13, color: "hsl(var(--muted-foreground))" }}>
                           {start.toLocaleTimeString("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit" })} – {end.toLocaleTimeString("ja-JP", { timeZone: "Asia/Tokyo", hour: "2-digit", minute: "2-digit" })}
                         </span>
