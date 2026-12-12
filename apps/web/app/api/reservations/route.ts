@@ -2,6 +2,7 @@ import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import { sendCreatedEmail } from "@/app/lib/email";
+import { buildSrtResource } from "@/app/lib/srt/resource";
 import { createAdminClient } from "@/app/lib/supabase/admin-client";
 import { isAdmin } from "@/app/lib/admin";
 import crypto from "node:crypto";
@@ -33,15 +34,6 @@ function randHex(len = 16) {
   return crypto.randomBytes(Math.ceil(len / 2)).toString("hex").slice(0, len);
 }
 
-function buildSrtUrl(args: { host: string; port: number; streamid: string; passphrase: string }) {
-  const q = new URLSearchParams({
-    streamid: args.streamid,
-    passphrase: args.passphrase,
-    mode: "caller",
-  });
-  return `srt://${args.host}:${args.port}?${q.toString()}`;
-}
-
 // GET /api/reservations
 export async function GET() {
   const supabase = await createClient();
@@ -70,7 +62,7 @@ export async function POST(req: NextRequest) {
   const adminForCheck = createAdminClient();
   const { data: profile } = await adminForCheck
     .from("profiles")
-    .select("beta_approved")
+    .select("beta_approved, locale")
     .eq("id", user.id)
     .single();
   const isBetaApproved = profile?.beta_approved === true || isAdmin(user.email);
@@ -148,35 +140,21 @@ export async function POST(req: NextRequest) {
       Math.max(1, maxIds)
     );
 
-    const shortId = String(data.id).slice(0, 8);
-
-    const items = Array.from({ length: cameraCount }, (_, i) => {
-      const cameraNo = i + 1;
-      const streamid = `cam${cameraNo}-${shortId}`;
-      const passphrase = randHex(16);
-      return {
-        camera_index: cameraNo,
-        streamid,
-        passphrase,
-        srt_url: buildSrtUrl({ host, port, streamid, passphrase }),
-      };
+    // パス名は `cam{n}-{予約ID先頭8桁}` に統一（app/lib/srt/path.ts）。
+    // 保存すると DB トリガが srt_paths（認証用の索引）へ自動で反映する。
+    const srtData = buildSrtResource({
+      reservationId: data.id,
+      cameraCount,
+      maxIds,
+      host,
+      port,
+      makePassphrase: () => randHex(16),
     });
 
     await admin
       .from("reservation_resources")
       .upsert(
-        {
-          reservation_id: data.id,
-          kind: "srt",
-          data: {
-            issued_at: new Date().toISOString(),
-            max_ids: Math.max(1, maxIds),
-            host,
-            port,
-            camera_count: cameraCount,
-            items,
-          },
-        },
+        { reservation_id: data.id, kind: "srt", data: srtData },
         { onConflict: "reservation_id,kind" }
       );
   } catch (e: any) {
@@ -192,16 +170,20 @@ export async function POST(req: NextRequest) {
       .eq("key", planKey)
       .single();
 
-    await sendCreatedEmail(user.email!, {
-      name: body.name,
-      planName: plan?.name ?? planKey,
-      startAt: startIso,
-      endAt: endIso,
-      totalPrice: body.total_price,
-      streamUrl: body.stream_url,
-      obsScene: body.obs_scene,
-      notes: body.notes,
-    });
+    await sendCreatedEmail(
+      user.email!,
+      {
+        name: body.name,
+        planName: plan?.name ?? planKey,
+        startAt: startIso,
+        endAt: endIso,
+        totalPrice: body.total_price,
+        streamUrl: body.stream_url,
+        obsScene: body.obs_scene,
+        notes: body.notes,
+      },
+      { locale: profile?.locale }
+    );
     console.log("[email] reservation created:", user.email);
   } catch (emailErr) {
     console.error("[email] error:", emailErr);

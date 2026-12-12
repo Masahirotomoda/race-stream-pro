@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
 import CancelButton from "./CancelButton";
 import ConnectionInfoPanel from "./ConnectionInfoPanel";
+import { fieldLabels, normalizeLocale, uiText } from "@/app/lib/i18n/dict";
 
 export const dynamic = "force-dynamic";
 
@@ -21,10 +22,10 @@ async function createClient() {
   );
 }
 
-const STATUS_CONFIG: Record<string, { label: string; color: string; bg: string }> = {
-  confirmed: { label: "確定", color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
-  pending:   { label: "保留中", color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
-  cancelled: { label: "キャンセル", color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
+const STATUS_COLORS: Record<string, { color: string; bg: string }> = {
+  confirmed: { color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
+  pending:   { color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
+  cancelled: { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
 };
 
 const PLAN_COLOR: Record<string, string> = {
@@ -58,6 +59,16 @@ export default async function ReservationDetailPage({
     .select("kind, data")
     .eq("reservation_id", id);
 
+  // 画面の言語は profiles.locale（無ければ日本語）
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("locale")
+    .eq("id", user.id)
+    .maybeSingle();
+  const locale = normalizeLocale(profile?.locale);
+  const ui = uiText(locale);
+  const labels = fieldLabels(locale);
+
   const byKind = new Map<string, any>();
   (resources ?? []).forEach((x: any) => byKind.set(x.kind, x.data));
   const srt = byKind.get("srt");
@@ -72,24 +83,33 @@ export default async function ReservationDetailPage({
     : null;
 
 
-  const s = STATUS_CONFIG[r.status] ?? { label: r.status, color: "#bbb", bg: "#1a1a1a" };
+  const statusColor = STATUS_COLORS[r.status] ?? { color: "#bbb", bg: "#1a1a1a" };
+  const statusLabel =
+    r.status === "confirmed" ? ui.status.confirmed
+    : r.status === "pending" ? ui.status.pending
+    : r.status === "cancelled" ? ui.status.cancelled
+    : r.status;
+  const s = { label: statusLabel, ...statusColor };
   const planColor = PLAN_COLOR[r.plan_key] ?? "#9ca3af";
   const planName = r.plans?.name ?? r.plan_key;
   const startDate = new Date(r.start_at);
   const endDate = new Date(r.end_at);
   const durationMin = Math.round((endDate.getTime() - startDate.getTime()) / 60000);
 
+  const fmt = (d: Date) =>
+    d.toLocaleString(locale, { timeZone: "Asia/Tokyo", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
   const rows: [string, React.ReactNode][] = [
-    ["予約 ID",   <span key="id"    style={{ fontFamily: "monospace", color: "#60a5fa", fontSize: 13 }}>{r.id}</span>],
-    ["プラン",    <span key="plan"  style={{ color: planColor, fontWeight: 700 }}>{planName}</span>],
-    ["ステータス",<span key="status" style={{ fontSize: 13, fontWeight: 700, color: s.color, background: s.bg, border: `1px solid ${s.color}44`, borderRadius: 20, padding: "3px 12px" }}>{s.label}</span>],
-    ["開始",      startDate.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })],
-    ["終了",      endDate.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" })],
-    ["放映時間",  `${durationMin} 分`],
-    ["合計金額",  <span key="price" style={{ fontSize: 16, fontWeight: 700, color: "#e63946" }}>¥{r.total_price.toLocaleString()}<span style={{ fontSize: 13, fontWeight: 400, color: "#aaa", marginLeft: 4 }}>(税込)</span></span>],
-    ...(r.stream_url ? [["配信 URL", <a key="url" href={r.stream_url} target="_blank" rel="noreferrer" style={{ color: "#60a5fa", fontSize: 13 }}>{r.stream_url}</a>] as [string, React.ReactNode]] : []),
-    ...(r.obs_scene  ? [["OBS シーン", r.obs_scene]  as [string, React.ReactNode]] : []),
-    ...(r.notes      ? [["メモ",       <span key="notes" style={{ whiteSpace: "pre-wrap" }}>{r.notes}</span>] as [string, React.ReactNode]] : []),
+    [ui.page.reservationId, <span key="id"    style={{ fontFamily: "monospace", color: "#60a5fa", fontSize: 13 }}>{r.id}</span>],
+    [labels.plan,  <span key="plan"  style={{ color: planColor, fontWeight: 700 }}>{planName}</span>],
+    [ui.page.status, <span key="status" style={{ fontSize: 13, fontWeight: 700, color: s.color, background: s.bg, border: `1px solid ${s.color}44`, borderRadius: 20, padding: "3px 12px" }}>{s.label}</span>],
+    [labels.start, fmt(startDate)],
+    [labels.end,   fmt(endDate)],
+    [labels.duration, `${durationMin} ${labels.minutes}`],
+    [labels.total, <span key="price" style={{ fontSize: 16, fontWeight: 700, color: "#e63946" }}>¥{r.total_price.toLocaleString()}<span style={{ fontSize: 13, fontWeight: 400, color: "#aaa", marginLeft: 4 }}>{labels.taxIncluded}</span></span>],
+    ...(r.stream_url ? [[labels.streamUrl, <a key="url" href={r.stream_url} target="_blank" rel="noreferrer" style={{ color: "#60a5fa", fontSize: 13 }}>{r.stream_url}</a>] as [string, React.ReactNode]] : []),
+    ...(r.obs_scene  ? [[labels.obsScene, r.obs_scene]  as [string, React.ReactNode]] : []),
+    ...(r.notes      ? [[labels.notes, <span key="notes" style={{ whiteSpace: "pre-wrap" }}>{r.notes}</span>] as [string, React.ReactNode]] : []),
   ];
 
   return (
@@ -106,7 +126,7 @@ export default async function ReservationDetailPage({
       </header>
 
       <main style={{ maxWidth: 680, margin: "0 auto", padding: "32px 24px" }}>
-        <a href="/reservations" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "hsl(var(--muted-foreground))", textDecoration: "none", marginBottom: 24 }}>← 予約一覧に戻る</a>
+        <a href="/reservations" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "hsl(var(--muted-foreground))", textDecoration: "none", marginBottom: 24 }}>← {ui.page.backToList}</a>
 
         {/* Race event header */}
         <div style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", marginBottom: 16 }}>
@@ -130,7 +150,7 @@ export default async function ReservationDetailPage({
 
         {/* Detail table */}
         <div style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", marginBottom: 24 }}>
-          <div style={{ padding: "14px 28px", borderBottom: "1px solid #1e1e1e", fontSize: 13, fontWeight: 700, color: "hsl(var(--muted-foreground))", letterSpacing: "0.1em", textTransform: "uppercase" }}>予約詳細</div>
+          <div style={{ padding: "14px 28px", borderBottom: "1px solid #1e1e1e", fontSize: 13, fontWeight: 700, color: "hsl(var(--muted-foreground))", letterSpacing: "0.1em", textTransform: "uppercase" }}>{ui.page.details}</div>
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <tbody>
               {rows.map(([label, value], i) => (
@@ -147,7 +167,7 @@ export default async function ReservationDetailPage({
                 {/* 接続情報 */}
         <div style={{ background:"#111", border:"1px solid #222", borderRadius:12, overflow:"hidden", marginBottom:24 }}>
           <div style={{ padding:"14px 28px", borderBottom:"1px solid #1e1e1e", fontSize:13, fontWeight:700, color:"#999", letterSpacing:"0.08em", textTransform:"uppercase" }}>
-            接続情報
+            {ui.page.connection}
           </div>
           <div style={{ padding:"18px 28px" }}>
             <ConnectionInfoPanel
@@ -156,15 +176,16 @@ export default async function ReservationDetailPage({
               win={win}
               provisionStatus={r.provision_status}
               planKey={r.plan_key}
+              locale={locale}
             />
           </div>
         </div>
 
 {/* Action buttons */}
         <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
-          <a href="/reservations" style={{ padding: "10px 24px", borderRadius: 6, fontSize: 14, fontWeight: 600, textDecoration: "none", color: "#bbb", border: "1px solid #333", background: "transparent" }}>一覧に戻る</a>
+          <a href="/reservations" style={{ padding: "10px 24px", borderRadius: 6, fontSize: 14, fontWeight: 600, textDecoration: "none", color: "#bbb", border: "1px solid #333", background: "transparent" }}>{ui.page.backToList}</a>
           {r.status !== "cancelled" && (
-            <a href={`/reservations/${id}/edit`} style={{ padding: "10px 24px", borderRadius: 6, fontSize: 14, fontWeight: 600, textDecoration: "none", color: "#60a5fa", border: "1px solid #60a5fa44", background: "rgba(96,165,250,0.1)" }}>編集する</a>
+            <a href={`/reservations/${id}/edit`} style={{ padding: "10px 24px", borderRadius: 6, fontSize: 14, fontWeight: 600, textDecoration: "none", color: "#60a5fa", border: "1px solid #60a5fa44", background: "rgba(96,165,250,0.1)" }}>{ui.page.edit}</a>
           )}
           {r.status !== "cancelled" && (
             <CancelButton reservationId={id} />
@@ -173,12 +194,12 @@ export default async function ReservationDetailPage({
       </main>
     
       <div style={{ marginTop: 16, padding: 12, borderRadius: 12, border: "1px solid rgba(255,255,255,0.12)", background: "rgba(255,255,255,0.03)" }}>
-        <div style={{ fontSize: 13, color: "rgba(255,255,255,0.85)", fontWeight: 700 }}>配信状態モニター</div>
+        <div style={{ fontSize: 13, color: "rgba(255,255,255,0.85)", fontWeight: 700 }}>{ui.page.monitorTitle}</div>
         <div style={{ fontSize: 12, color: "rgba(255,255,255,0.65)", marginTop: 6 }}>
-          ライブプレビュー / 視聴者数 / 配信時間を確認できます。
+          {ui.page.monitorDesc}
         </div>
         <a href={`/reservations/${id}/monitor`} style={{ display: "inline-block", marginTop: 10, color: "rgba(160,220,255,0.95)", textDecoration: "none", fontSize: 13 }}>
-          → モニターを開く
+          → {ui.page.openMonitor}
         </a>
       </div>
 

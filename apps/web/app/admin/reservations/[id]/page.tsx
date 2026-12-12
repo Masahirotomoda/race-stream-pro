@@ -5,6 +5,8 @@ import LogoutButton from "@/app/components/LogoutButton";
 import { useRouter, useParams } from "next/navigation";
 import { createBrowserClient } from "@supabase/ssr";
 import CalendarPicker from "@/app/components/CalendarPicker";
+import { isVmPlanKey } from "@/app/lib/vm/plan";
+import { canDeleteVm, canRetryProvision } from "@/app/lib/vm/status-view";
 
 type Plan = { key: string; name: string; price_per_15m: number };
 type Reservation = {
@@ -40,6 +42,37 @@ function minPlusFifteen(val: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+type VmOpsState = {
+  provision_status:   string | null;
+  job_status:         string | null;
+  job_attempts:       number;
+  job_max_attempts?:  number;
+  job_created_at?:    string | null;
+  job_error:          string | null;
+  is_admin:           boolean;
+  active_job:         { id: string; action: string; status: string } | null;
+};
+
+const PROVISION_STATUS_LABEL: Record<string, string> = {
+  queued:         "起動待ち",
+  provisioning:   "起動中",
+  provisioned:    "払い出し済み",
+  deprovisioning: "削除中",
+  deprovisioned:  "削除済み",
+  failed:         "失敗",
+};
+
+const SKIP_REASON_LABEL: Record<string, string> = {
+  not_found:       "予約が見つかりません",
+  not_vm_plan:     "VM プランではありません",
+  already_active:  "すでに実行中です（二重実行はしません）",
+  already_done:    "すでに払い出し済みです",
+  cooldown:        "直前に実行済みです。少し待ってからお試しください",
+  nothing_to_remove: "削除する VM がありません",
+  already_removed: "すでに削除済みです",
+  deprovisioning:  "削除処理中です",
+};
+
 const STATUS_OPTIONS = [
   { value: "pending",   label: "保留中",     color: "#f59e0b" },
   { value: "confirmed", label: "確定",       color: "#22c55e" },
@@ -67,6 +100,12 @@ export default function AdminEditReservationPage() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [error, setError] = useState("");
 
+  // 払い出しの運用操作
+  const [vmState, setVmState] = useState<VmOpsState | null>(null);
+  const [opsBusy, setOpsBusy] = useState<null | "retry" | "delete">(null);
+  const [opsConfirm, setOpsConfirm] = useState<null | "retry" | "delete">(null);
+  const [opsMessage, setOpsMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
   const selectedPlan = plans.find(p => p.key === original?.plan_key);
   const newPrice = calcPrice(selectedPlan, startVal, endVal);
   const originalPrice = original?.total_price ?? 0;
@@ -89,6 +128,62 @@ export default function AdminEditReservationPage() {
       setLoading(false);
     });
   }, [id]);
+
+  async function fetchVmState() {
+    try {
+      const res = await fetch(`/api/reservations/${id}/provision-status`, { cache: "no-store" });
+      if (!res.ok) return;
+      setVmState(await res.json());
+    } catch {
+      // 状態が取れなくても編集操作は続けられる
+    }
+  }
+
+  useEffect(() => {
+    if (!original || !isVmPlanKey(original.plan_key)) return;
+    fetchVmState();
+    const timer = setInterval(fetchVmState, 15_000);
+    return () => clearInterval(timer);
+  }, [id, original?.plan_key]);
+
+  async function handleVmAction(kind: "retry" | "delete") {
+    setOpsBusy(kind);
+    setOpsMessage(null);
+    try {
+      const res =
+        kind === "retry"
+          ? await fetch(`/api/admin/reservations/${id}/vm-provision`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "retry-provision" }),
+            })
+          : await fetch(`/api/admin/reservations/${id}/vm-provision`, { method: "DELETE" });
+
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+
+      if (json?.skipped) {
+        setOpsMessage({
+          ok: false,
+          text: `実行しませんでした: ${SKIP_REASON_LABEL[json.reason] ?? json.reason}`,
+        });
+      } else {
+        setOpsMessage({
+          ok: true,
+          text:
+            kind === "retry"
+              ? "払い出しジョブを queued に戻しました。次回の cron 実行で処理されます。"
+              : "削除ジョブを queued に積みました。次回の cron 実行で処理されます。",
+        });
+      }
+      await fetchVmState();
+    } catch (e) {
+      setOpsMessage({ ok: false, text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setOpsBusy(null);
+      setOpsConfirm(null);
+    }
+  }
 
   async function handleConfirmOnly() {
     setSaving(true);
@@ -264,6 +359,107 @@ export default function AdminEditReservationPage() {
             </form>
           </div>
         </div>
+
+        {/* 払い出しの運用操作（VM プランのみ） */}
+        {original && isVmPlanKey(original.plan_key) && (() => {
+          const activeJob = Boolean(vmState?.active_job);
+          const retryOk = canRetryProvision({
+            provisionStatus: vmState?.provision_status ?? null,
+            activeJob,
+          });
+          const deleteOk = canDeleteVm({
+            provisionStatus: vmState?.provision_status ?? null,
+            activeJob,
+          });
+          return (
+            <div style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", marginBottom: 16 }}>
+              <div style={{ padding: "14px 24px", borderBottom: "1px solid #1e1e1e", fontSize: 13, fontWeight: 700, color: "hsl(var(--muted-foreground))", letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                払い出し操作
+              </div>
+              <div style={{ padding: "20px 24px" }}>
+                {!vmState ? (
+                  <p style={{ margin: 0, fontSize: 13, color: "hsl(var(--muted-foreground))" }}>状態を取得中…</p>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "140px 1fr", gap: 8, fontSize: 13 }}>
+                      <span style={{ color: "hsl(var(--muted-foreground))" }}>VM の状態</span>
+                      <span style={{ fontWeight: 700 }}>
+                        {PROVISION_STATUS_LABEL[vmState.provision_status ?? ""] ?? "未払い出し"}
+                        {activeJob && (
+                          <span style={{ marginLeft: 8, fontSize: 12, fontWeight: 600, color: "#f59e0b" }}>
+                            （{vmState.active_job?.action} 実行中）
+                          </span>
+                        )}
+                      </span>
+                      <span style={{ color: "hsl(var(--muted-foreground))" }}>直近ジョブ</span>
+                      <span>
+                        {vmState.job_status ?? "—"}
+                        {vmState.job_attempts > 0 && (
+                          <span style={{ marginLeft: 8, fontSize: 12, color: "#888" }}>
+                            試行 {vmState.job_attempts}/{vmState.job_max_attempts ?? 3}
+                          </span>
+                        )}
+                        {vmState.job_created_at && (
+                          <span style={{ marginLeft: 8, fontSize: 12, color: "#666" }}>
+                            {new Date(vmState.job_created_at).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}
+                          </span>
+                        )}
+                      </span>
+                      {vmState.job_error && (
+                        <>
+                          <span style={{ color: "hsl(var(--muted-foreground))" }}>last_error</span>
+                          <span style={{ fontFamily: "monospace", fontSize: 11, color: "#f87171", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                            {vmState.job_error}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {opsMessage && (
+                      <div style={{ background: opsMessage.ok ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.1)", border: `1px solid ${opsMessage.ok ? "rgba(34,197,94,0.3)" : "rgba(239,68,68,0.3)"}`, borderRadius: 6, padding: "10px 14px", fontSize: 13, color: opsMessage.ok ? "#22c55e" : "#ef4444" }}>
+                        {opsMessage.text}
+                      </div>
+                    )}
+
+                    {opsConfirm ? (
+                      <div style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.3)", borderRadius: 8, padding: 16 }}>
+                        <p style={{ margin: "0 0 12px", fontSize: 13, fontWeight: 700, color: "#f59e0b" }}>
+                          {opsConfirm === "retry"
+                            ? "払い出しを再実行します。失敗したジョブを queued に戻して再投入します。よろしいですか？"
+                            : "VM を今すぐ削除します。実行中の配信は停止します。よろしいですか？"}
+                        </p>
+                        <div style={{ display: "flex", gap: 10 }}>
+                          <button type="button" onClick={() => setOpsConfirm(null)}
+                            style={{ flex: 1, padding: "10px 0", borderRadius: 6, fontSize: 13, fontWeight: 600, border: "1px solid #333", background: "transparent", color: "#bbb", cursor: "pointer" }}>
+                            戻る
+                          </button>
+                          <button type="button" onClick={() => handleVmAction(opsConfirm)} disabled={opsBusy !== null}
+                            style={{ flex: 1, padding: "10px 0", borderRadius: 6, fontSize: 13, fontWeight: 700, border: "none", background: opsConfirm === "delete" ? "#e63946" : "#f59e0b", color: "#fff", cursor: opsBusy ? "not-allowed" : "pointer", opacity: opsBusy ? 0.7 : 1 }}>
+                            {opsBusy ? "実行中…" : "実行する"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                        <button type="button" onClick={() => setOpsConfirm("retry")} disabled={!retryOk || opsBusy !== null}
+                          style={{ padding: "10px 20px", borderRadius: 6, fontSize: 13, fontWeight: 700, border: "1px solid rgba(245,158,11,0.4)", background: "rgba(245,158,11,0.12)", color: retryOk ? "#f59e0b" : "#666", cursor: retryOk && !opsBusy ? "pointer" : "not-allowed" }}>
+                          🔁 払い出しを再実行
+                        </button>
+                        <button type="button" onClick={() => setOpsConfirm("delete")} disabled={!deleteOk || opsBusy !== null}
+                          style={{ padding: "10px 20px", borderRadius: 6, fontSize: 13, fontWeight: 700, border: "1px solid rgba(239,68,68,0.4)", background: "rgba(239,68,68,0.1)", color: deleteOk ? "#ef4444" : "#666", cursor: deleteOk && !opsBusy ? "pointer" : "not-allowed" }}>
+                          🗑 VM を今すぐ削除
+                        </button>
+                      </div>
+                    )}
+                    <p style={{ margin: 0, fontSize: 11, color: "#666" }}>
+                      ※ 実行中ジョブがあるときはボタンを無効化しています。同じ操作の連打はサーバー側でも拒否します。
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* 危険操作ゾーン：削除 */}
         <div style={{ background: "#111", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 12, overflow: "hidden" }}>

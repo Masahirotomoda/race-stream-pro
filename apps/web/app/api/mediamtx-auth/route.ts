@@ -1,6 +1,12 @@
 // apps/web/app/api/mediamtx-auth/route.ts
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { normalizeStreamPath } from "@/app/lib/srt/path";
+import {
+  resolveSrtAuth,
+  type SrtLookupPort,
+  type SrtPathIndexRow,
+} from "@/app/lib/srt/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,14 +23,6 @@ type MtxAuthBody = {
 
 function minutes(n: number) {
   return n * 60 * 1000;
-}
-
-function normalizeStreamId(raw: string) {
-  const parts = raw.split(":");
-  if (parts[0] === "publish" || parts[0] === "read" || parts[0] === "playback") {
-    return parts[1] ?? raw;
-  }
-  return raw;
 }
 
 function mask(s: string, keep = 4) {
@@ -44,6 +42,45 @@ function createAdminClient() {
   });
 }
 
+/**
+ * パス名から予約を引くための DB アクセス。
+ * 以前のように reservation_resources を全件走査せず、
+ * srt_paths（path が主キー）を 1 行だけ引く。
+ */
+function createLookupPort(admin: ReturnType<typeof createAdminClient>): SrtLookupPort {
+  return {
+    async findByPath(path: string): Promise<SrtPathIndexRow | null> {
+      const { data, error } = await admin
+        .from("srt_paths")
+        .select("reservation_id, camera_index")
+        .eq("path", path)
+        .maybeSingle();
+      if (error) {
+        if (error.code === "42P01") {
+          // マイグレーション未適用。デプロイ順の誤りなので明示して落とす。
+          console.error(
+            "[mediamtx-auth] srt_paths がありません。先に migration_srt_path_index.sql を適用してください"
+          );
+          throw new Error("srt_paths table missing");
+        }
+        throw error;
+      }
+      return (data as SrtPathIndexRow | null) ?? null;
+    },
+
+    async findSrtResource(reservationId: string): Promise<unknown | null> {
+      const { data, error } = await admin
+        .from("reservation_resources")
+        .select("data")
+        .eq("reservation_id", reservationId)
+        .eq("kind", "srt")
+        .maybeSingle();
+      if (error) throw error;
+      return data?.data ?? null;
+    },
+  };
+}
+
 export async function POST(req: Request) {
   let body: MtxAuthBody;
   try {
@@ -59,10 +96,10 @@ export async function POST(req: Request) {
 
   const params = new URLSearchParams(body.query ?? "");
 
-  // ★ pathは body.path を最優先（MediaMTXがここに入れてくる）
-  const streamPath = normalizeStreamId(body.path ?? params.get("streamid") ?? "");
+  // path は body.path を最優先（MediaMTX がここに入れてくる）
+  const streamPath = normalizeStreamPath(body.path ?? params.get("streamid") ?? "");
 
-  // ★ tokenは body.password を最優先（streamid の user:pass の pass がここに来る）
+  // token は body.password を最優先（streamid の user:pass の pass がここに来る）
   const token = body.password ?? params.get("passphrase") ?? "";
 
   if (!streamPath || !token) {
@@ -81,35 +118,25 @@ export async function POST(req: Request) {
 
   try {
     const admin = createAdminClient();
+    const resolution = await resolveSrtAuth(streamPath, token, createLookupPort(admin));
 
-    // items[] の中に streamid + passphrase が含まれる行を検索
-    // contains() は余分なフィールドがあると一致しないため RPC で検索
-    const { data: rrList, error: rrErr } = await admin
-      .from("reservation_resources")
-      .select("reservation_id, data")
-      .eq("kind", "srt");
-
-    if (rrErr) {
-      console.error("[mediamtx-auth] db error", rrErr);
-      return NextResponse.json({ ok: false, message: "server error" }, { status: 500 });
-    }
-
-    const rr = (rrList ?? []).find((row: any) => {
-      const items: any[] = row.data?.items ?? [];
-      return items.some(
-        (item: any) => item.streamid === streamPath && item.passphrase === token
-      );
-    });
-
-    if (!rr) {
-      console.warn("[mediamtx-auth] unauthorized", { streamPath, token: mask(token) });
+    if (!resolution.ok) {
+      // 秘密情報（パスフレーズ）は出さない。パス名と結果だけ。
+      console.warn("[mediamtx-auth] rejected", {
+        streamPath,
+        token: mask(token),
+        reason: resolution.code,
+      });
+      if (resolution.code === "lookup_error") {
+        return NextResponse.json({ ok: false, message: "server error" }, { status: 500 });
+      }
       return NextResponse.json({ ok: false, message: "Unauthorized" }, { status: 401 });
     }
 
     const { data: rsv, error: rsvErr } = await admin
       .from("reservations")
       .select("id, status, start_at, end_at")
-      .eq("id", rr.reservation_id)
+      .eq("id", resolution.reservationId)
       .single();
 
     if (rsvErr || !rsv) {
@@ -129,7 +156,11 @@ export async function POST(req: Request) {
     if (now < windowStart) return NextResponse.json({ ok: false, message: "too early" }, { status: 401 });
     if (now > windowEnd) return NextResponse.json({ ok: false, message: "expired" }, { status: 401 });
 
-    return NextResponse.json({ ok: true, reservation_id: rsv.id });
+    return NextResponse.json({
+      ok: true,
+      reservation_id: rsv.id,
+      camera_index: resolution.cameraIndex,
+    });
   } catch (e) {
     console.error("[mediamtx-auth] exception", e);
     return NextResponse.json({ ok: false, message: "server error" }, { status: 500 });

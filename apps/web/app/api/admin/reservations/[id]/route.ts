@@ -143,7 +143,17 @@ async function getReservationWithUser(admin: ReturnType<typeof createAdminClient
   if (!r) return null;
 
   const { data: userData } = await admin.auth.admin.getUserById(r.user_id);
-  return { reservation: r, userEmail: userData?.user?.email ?? null };
+  // メールの言語は profiles.locale（無ければ日本語）
+  const { data: profile } = await admin
+    .from("profiles")
+    .select("locale")
+    .eq("id", r.user_id)
+    .maybeSingle();
+  return {
+    reservation: r,
+    userEmail: userData?.user?.email ?? null,
+    locale: (profile?.locale as string | null) ?? null,
+  };
 }
 
 // PUT /api/admin/reservations/[id]  時間・料金変更
@@ -189,14 +199,14 @@ export async function PUT(
       };
 
       if (body.status === "confirmed") {
-        await sendConfirmedEmail(info.userEmail, emailData);
+        await sendConfirmedEmail(info.userEmail, emailData, { locale: info.locale });
         console.log("[email] 予約確定メール送信:", info.userEmail);
       } else if (body.status === "cancelled") {
-        await sendCancelledEmail(info.userEmail, emailData);
+        await sendCancelledEmail(info.userEmail, emailData, { locale: info.locale });
         console.log("[email] キャンセルメール送信:", info.userEmail);
       } else {
         // ステータス変更なし → 時間変更メール
-        await sendTimeChangedEmail(info.userEmail, emailData);
+        await sendTimeChangedEmail(info.userEmail, emailData, { locale: info.locale });
         console.log("[email] 時間変更メール送信:", info.userEmail);
       }
     }
@@ -264,10 +274,10 @@ export async function PATCH(
       };
 
       if (status === "confirmed") {
-        await sendConfirmedEmail(info.userEmail, emailData);
+        await sendConfirmedEmail(info.userEmail, emailData, { locale: info.locale });
         console.log("[email] 予約確定メール送信:", info.userEmail);
       } else if (status === "cancelled") {
-        await sendCancelledEmail(info.userEmail, emailData);
+        await sendCancelledEmail(info.userEmail, emailData, { locale: info.locale });
         console.log("[email] キャンセルメール送信:", info.userEmail);
       }
     }
@@ -305,11 +315,13 @@ export async function DELETE(
 
   // 削除前にユーザーメールを取得
   let userEmail: string | null = null;
+  let userLocale: string | null = null;
   let emailData: Parameters<typeof sendCancelledEmail>[1] | null = null;
   try {
     const info = await getReservationWithUser(admin, id);
     if (info) {
       userEmail = info.userEmail;
+      userLocale = info.locale;
       emailData = {
         name:       info.reservation.name,
         planName:   info.reservation.plans?.name ?? info.reservation.plan_key,
@@ -329,7 +341,7 @@ export async function DELETE(
   // 削除後にキャンセルメール送信
   if (userEmail && emailData) {
     try {
-      await sendCancelledEmail(userEmail, emailData);
+      await sendCancelledEmail(userEmail, emailData, { locale: userLocale });
       console.log("[email] 削除通知メール送信:", userEmail);
     } catch (emailErr: unknown) {
       console.error("[email] 送信エラー:", emailErr);

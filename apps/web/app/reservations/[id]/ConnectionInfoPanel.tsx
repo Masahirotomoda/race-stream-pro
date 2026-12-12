@@ -2,6 +2,13 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { isVmPlanKey } from "@/app/lib/vm/plan";
+import { buildVmStatusView, type VmStatusView } from "@/app/lib/vm/status-view";
+import {
+  fillTemplate,
+  normalizeLocale,
+  uiText,
+  type ReservationUiStrings,
+} from "@/app/lib/i18n/dict";
 
 // ─── 型定義 ────────────────────────────────────────────────────
 interface SrtItem {
@@ -31,6 +38,13 @@ interface ProvisionStatusResponse {
   job_status:       string | null;
   job_error:        string | null;
   job_attempts:     number;
+  job_max_attempts?: number;
+  /** 現在のジョブが積まれた時刻（経過時間の表示に使う） */
+  job_created_at?:  string | null;
+  /** 再実行で戻した場合の実行予定時刻 */
+  job_run_at?:      string | null;
+  is_admin?:        boolean;
+  active_job?:      { id: string; action: string; status: string } | null;
   rdp_host:         string | null;
   rdp_port:         number | null;
   username:         string | null;
@@ -43,6 +57,8 @@ interface Props {
   win:             WinData | null;
   provisionStatus: string | null;
   planKey:         string;
+  /** 表示言語（profiles.locale）。未指定は日本語。 */
+  locale?:         string;
 }
 
 // ─── カメラカラー ───────────────────────────────────────────────
@@ -427,34 +443,84 @@ function RdpInstructions({ rdpHost, rdpPort, username, password }: { rdpHost: st
   );
 }
 
-// ─── PollingStatus ───────────────────────────────────────────────
-function PollingStatus({ jobStatus, jobError, jobAttempts }: { jobStatus: string | null; jobError: string | null; jobAttempts: number }) {
-  if (jobStatus === "succeeded") return null;
-  const statusMap: Record<string, { icon: string; text: string; color: string }> = {
-    queued:  { icon: "⏳", text: "VM の起動準備中...",   color: "#f59e0b" },
-    running: { icon: "🔄", text: "VM を起動しています...", color: "#4895ef" },
-    failed:  { icon: "❌", text: "VM の起動に失敗しました", color: "#f87171" },
-  };
-  const info = jobStatus ? statusMap[jobStatus] : null;
+// ─── VM 状態カード ──────────────────────────────────────────────
+const VM_STATUS_STYLE: Record<
+  VmStatusView["kind"],
+  { icon: string; color: string; bg: string; border: string }
+> = {
+  ready:        { icon: "✅", color: "#2dc653", bg: "rgba(45,198,83,0.08)",   border: "rgba(45,198,83,0.25)" },
+  preparing:    { icon: "⏳", color: "#f59e0b", bg: "rgba(245,158,11,0.08)",  border: "rgba(245,158,11,0.25)" },
+  starting:     { icon: "🔄", color: "#4895ef", bg: "rgba(72,149,239,0.08)",  border: "rgba(72,149,239,0.25)" },
+  retrying:     { icon: "🔁", color: "#f59e0b", bg: "rgba(245,158,11,0.08)",  border: "rgba(245,158,11,0.25)" },
+  failed:       { icon: "❌", color: "#f87171", bg: "rgba(248,113,113,0.08)", border: "rgba(248,113,113,0.25)" },
+  finalizing:   { icon: "🧹", color: "#9ca3af", bg: "rgba(156,163,175,0.08)", border: "rgba(156,163,175,0.25)" },
+  removed:      { icon: "✅", color: "#9ca3af", bg: "rgba(156,163,175,0.06)", border: "rgba(156,163,175,0.2)" },
+  "not-assigned": { icon: "⏳", color: "#9ca3af", bg: "rgba(156,163,175,0.06)", border: "rgba(156,163,175,0.2)" },
+};
+
+function vmMessage(view: VmStatusView, ui: ReservationUiStrings): string {
+  switch (view.kind) {
+    case "preparing":    return ui.vm.preparing;
+    case "starting":     return ui.vm.starting;
+    case "retrying":     return ui.vm.retrying;
+    case "failed":       return ui.vm.failed;
+    case "finalizing":   return ui.vm.deprovisioning;
+    case "removed":      return ui.vm.deprovisioned;
+    case "ready":        return ui.vm.ready;
+    default:             return ui.vm.notAssigned;
+  }
+}
+
+function VmStatusCard({ view, ui }: { view: VmStatusView; ui: ReservationUiStrings }) {
+  if (view.kind === "ready") return null;
+  const style = VM_STATUS_STYLE[view.kind];
+  const showTiming =
+    view.kind === "preparing" || view.kind === "starting" || view.kind === "retrying" || view.kind === "failed";
+
   return (
-    <div style={{ background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.25)", borderRadius: 10, padding: "14px 18px" }}>
-      {info ? (
-        <>
-          <p style={{ fontWeight: 600, color: info.color, margin: 0 }}>{info.icon} {info.text}</p>
-          {jobAttempts > 0 && <p style={{ fontSize: 12, color: "#888", margin: "4px 0 0" }}>試行回数: {jobAttempts}</p>}
-          {jobError    && <p style={{ fontSize: 12, color: "#f87171", margin: "4px 0 0" }}>エラー: {jobError}</p>}
-          {jobStatus !== "failed" && <p style={{ fontSize: 12, color: "#666", margin: "6px 0 0" }}>自動的に更新されます（15 秒ごと）</p>}
-        </>
-      ) : (
-        <p style={{ color: "#aaa", fontSize: 13, margin: 0 }}>⏳ VM の状態を確認中...</p>
+    <div style={{ background: style.bg, border: `1px solid ${style.border}`, borderRadius: 10, padding: "14px 18px" }}>
+      <p style={{ fontWeight: 600, color: style.color, margin: 0 }}>
+        {style.icon} {vmMessage(view, ui)}
+      </p>
+
+      {showTiming && view.elapsedMinutes !== null && (
+        <p style={{ fontSize: 12, color: "#888", margin: "4px 0 0" }}>
+          {fillTemplate(ui.vm.elapsed, { minutes: view.elapsedMinutes })}
+        </p>
+      )}
+      {showTiming && view.estimatedRemainingMinutes !== null && (
+        <p style={{ fontSize: 12, color: "#888", margin: "4px 0 0" }}>
+          {fillTemplate(ui.vm.estimatedWait, { minutes: view.estimatedRemainingMinutes })}
+        </p>
+      )}
+      {view.attempts > 0 && (
+        <p style={{ fontSize: 12, color: "#888", margin: "4px 0 0" }}>
+          {fillTemplate(ui.vm.attempts, { attempts: view.attempts, max: view.maxAttempts })}
+        </p>
+      )}
+
+      {view.showAdminDetail && view.adminDetail && (
+        <div style={{ marginTop: 8, padding: "8px 10px", background: "rgba(0,0,0,0.35)", borderRadius: 6 }}>
+          <div style={{ fontSize: 11, color: "#f87171", fontWeight: 700, marginBottom: 4 }}>
+            {ui.vm.adminDetail}
+          </div>
+          <div style={{ fontSize: 11, color: "#c9c9d4", fontFamily: "monospace", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+            {view.adminDetail}
+          </div>
+        </div>
+      )}
+
+      {view.autoRefresh && (
+        <p style={{ fontSize: 12, color: "#666", margin: "6px 0 0" }}>{ui.vm.autoRefresh}</p>
       )}
     </div>
   );
 }
 
 // ─── メイン コンポーネント ───────────────────────────────────────
-export default function ConnectionInfoPanel({ reservationId, srt, win, provisionStatus, planKey }: Props) {
+export default function ConnectionInfoPanel({ reservationId, srt, win, provisionStatus, planKey, locale }: Props) {
   const isObsPlan = isVmPlanKey(planKey);
+  const ui = uiText(normalizeLocale(locale));
 
   const [polledStatus, setPolledStatus] = useState<ProvisionStatusResponse | null>(null);
   const [pollingError, setPollingError] = useState<string | null>(null);
@@ -486,6 +552,20 @@ export default function ConnectionInfoPanel({ reservationId, srt, win, provision
   const jobStatus            = polledStatus?.job_status ?? null;
   const jobError             = polledStatus?.job_error ?? null;
   const jobAttempts          = polledStatus?.job_attempts ?? 0;
+  const jobCreatedAt         = polledStatus?.job_run_at ?? polledStatus?.job_created_at ?? null;
+  const isAdmin              = Boolean(polledStatus?.is_admin);
+  const maxAttempts          = polledStatus?.job_max_attempts;
+
+  const view = buildVmStatusView({
+    provisionStatus: currentProvisionStatus,
+    jobStatus,
+    jobAttempts,
+    jobCreatedAt,
+    jobError,
+    isAdmin,
+    hasRdp: Boolean(rdpHost),
+    maxAttempts,
+  });
 
   // SRT items を正規化（新形式 items[] / 旧形式 stream_key フォールバック）
   const host  = srt?.host ?? "srt.beql.jp";
@@ -501,7 +581,7 @@ export default function ConnectionInfoPanel({ reservationId, srt, win, provision
       {srt && (
         <section>
           <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ fontSize: 20 }}>📡</span> SRT 接続情報
+            <span style={{ fontSize: 20 }}>📡</span> {ui.section.srt}
           </h2>
 
           {/* 共通情報 */}
@@ -531,32 +611,20 @@ export default function ConnectionInfoPanel({ reservationId, srt, win, provision
       {isObsPlan && (
         <section>
           <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ fontSize: 20 }}>🖥</span> Windows OBS VM 接続情報
+            <span style={{ fontSize: 20 }}>🖥</span> {ui.section.obsVm}
           </h2>
 
           {pollingError && (
-            <div style={{ color: "#f87171", fontSize: 13, marginBottom: 12 }}>⚠️ 状態取得エラー: {pollingError}</div>
+            <div style={{ color: "#f87171", fontSize: 13, marginBottom: 12 }}>
+              ⚠️ {ui.vm.pollingError}: {pollingError}
+            </div>
           )}
 
-          {(!rdpHost || currentProvisionStatus === "provisioning" || currentProvisionStatus === null) && jobStatus !== null && (
-            <PollingStatus jobStatus={jobStatus} jobError={jobError} jobAttempts={jobAttempts} />
-          )}
-
-          {rdpHost && currentProvisionStatus === "provisioned" && (
+          {view.kind === "ready" && rdpHost && (
             <RdpInstructions rdpHost={rdpHost} rdpPort={rdpPort} username={username} password={rdpPassword} />
           )}
 
-          {!rdpHost && currentProvisionStatus !== "provisioned" && jobStatus === null && (
-            <div style={{ background: "#1a1a24", border: "1px solid #2e2e40", borderRadius: 10, padding: 16, fontSize: 13, color: "#888" }}>
-              ⏳ VM はまだ割り当てられていません。予約開始時刻に自動的に起動されます。
-            </div>
-          )}
-
-          {currentProvisionStatus === "deprovisioned" && (
-            <div style={{ background: "#1a1a24", border: "1px solid #2e2e40", borderRadius: 10, padding: 16, fontSize: 13, color: "#888" }}>
-              ✅ 予約終了につき VM は削除されました。
-            </div>
-          )}
+          <VmStatusCard view={view} ui={ui} />
         </section>
       )}
     </div>

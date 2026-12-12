@@ -131,8 +131,13 @@ export default function AdminVmsPage() {
         headers: { "Content-Type": "application/json" },
         body: action === "provision" ? JSON.stringify({ action }) : undefined,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      alert(`✅ ${label}ジョブをキューに追加しました`);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+      if (json?.skipped) {
+        alert(`⚠ 実行しませんでした（${json.reason ?? "already active"}）`);
+      } else {
+        alert(`✅ ${label}ジョブをキューに追加しました`);
+      }
       fetchReservations();
       fetchJobs();
     } catch (e) {
