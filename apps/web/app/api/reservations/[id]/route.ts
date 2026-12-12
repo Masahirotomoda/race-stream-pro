@@ -1,6 +1,10 @@
 import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
+import { createAdminClient } from "@/app/lib/supabase/admin-client";
+import { paymentsEnabled } from "@/app/lib/payments/config";
+import { buildRefundParams, cancellationRefundDecision } from "@/app/lib/payments/refund";
+import { expireCheckoutSession, getStripe } from "@/app/lib/payments/stripe";
 
 async function createClient() {
   const cookieStore = await cookies();
@@ -90,6 +94,15 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid status" }, { status: 400 });
   }
 
+  // 返金判定に使う支払い情報を、更新前に自分の予約として読む
+  const { data: current } = await supabase
+    .from("reservations")
+    .select("id, status, start_at, payment_status, stripe_payment_intent_id, stripe_checkout_session_id")
+    .eq("id", id)
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
+
   const { data, error } = await supabase
     .from("reservations")
     .update({ status })
@@ -99,5 +112,45 @@ export async function PATCH(
     .single();
 
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
-  return NextResponse.json({ item: data });
+
+  // ---- 利用者キャンセル時の自動返金（開始 24 時間前まで） ----
+  // 返金に失敗してもキャンセル自体は成立させる。運用は管理画面の返金で拾える。
+  let refund: { applied: boolean; reason: string } = { applied: false, reason: "not_cancelled" };
+  if (status === "cancelled" && paymentsEnabled()) {
+    // キャンセル後に古い決済ページから支払われるのを防ぐ
+    await expireCheckoutSession(current.stripe_checkout_session_id);
+
+    const decision = cancellationRefundDecision({
+      startAt: current.start_at,
+      now: new Date(),
+      paymentStatus: current.payment_status ?? null,
+    });
+    refund = { applied: false, reason: decision.reason };
+
+    if (decision.refund && current.stripe_payment_intent_id) {
+      const stripe = getStripe();
+      if (stripe) {
+        try {
+          await stripe.refunds.create(
+            buildRefundParams({
+              reservationId: id,
+              paymentIntentId: current.stripe_payment_intent_id,
+            })
+          );
+          const admin = createAdminClient();
+          await admin
+            .from("reservations")
+            .update({ payment_status: "refunded" })
+            .eq("id", id);
+          refund = { applied: true, reason: decision.reason };
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          console.error("[payments] cancellation refund failed:", msg);
+          refund = { applied: false, reason: "refund_failed" };
+        }
+      }
+    }
+  }
+
+  return NextResponse.json({ item: data, refund });
 }

@@ -3,120 +3,31 @@ import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import { isAdmin } from "@/app/lib/admin";
 import { createAdminClient } from "@/app/lib/supabase/admin-client";
+import { enqueueDeprovisionJob, enqueueProvisionJob } from "@/app/lib/vm/jobs";
+import { expireCheckoutSession } from "@/app/lib/payments/stripe";
 import {
   sendConfirmedEmail,
   sendCancelledEmail,
   sendTimeChangedEmail,
 } from "@/app/lib/email";
-import { normalizeProvisionStatus } from "@/app/lib/vm/provision-status";
-import { isVmPlanKey } from "@/app/lib/vm/plan";
-import { shouldEnqueueProvision, type ReservationForVm } from "@/app/lib/vm/scheduling";
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
-/**
- * 確定時に provision ジョブを積む。
- * - VM プラン以外は何もしない
- * - すでに queued 以降（provisioning / provisioned / deprovisioning）ならスキップ
- * - 同一 action の active ジョブがあればスキップ（DB の一意インデックスでも防ぐ）
- */
-async function enqueueProvisionJob(
+/** キャンセル時に、開いている Stripe Checkout Session を失効させる（ベストエフォート）。 */
+async function expireOpenCheckoutSession(
   admin: ReturnType<typeof createAdminClient>,
   reservationId: string
-): Promise<string | null> {
-  const { data } = await admin
-    .from("reservations")
-    .select("id, status, plan_key, end_at, provision_status")
-    .eq("id", reservationId)
-    .maybeSingle();
-
-  const reservation = data as ReservationForVm | null;
-  if (!reservation || !shouldEnqueueProvision(reservation, new Date())) return null;
-
-  const { data: active } = await admin
-    .from("provisioning_jobs")
-    .select("id")
-    .eq("reservation_id", reservationId)
-    .eq("action", "provision")
-    .in("status", ["queued", "running"])
-    .limit(1);
-  if (active && active.length > 0) return active[0].id;
-
-  const { data: job, error } = await admin
-    .from("provisioning_jobs")
-    .insert({
-      reservation_id: reservationId,
-      action: "provision",
-      status: "queued",
-      run_at: new Date().toISOString(),
-    })
-    .select("id")
-    .maybeSingle();
-
-  if (error) {
-    // 23505 = 一意インデックス（同時実行）
-    if (error.code === "23505") return null;
-    throw new Error(error.message);
+): Promise<void> {
+  try {
+    const { data } = await admin
+      .from("reservations")
+      .select("stripe_checkout_session_id")
+      .eq("id", reservationId)
+      .maybeSingle();
+    await expireCheckoutSession(data?.stripe_checkout_session_id);
+  } catch (e) {
+    console.warn("[payments] checkout session expiry skipped:", e instanceof Error ? e.message : e);
   }
-
-  await admin
-    .from("reservations")
-    .update({ provision_status: "queued" })
-    .eq("id", reservationId);
-
-  return job?.id ?? null;
-}
-
-/**
- * キャンセル時に deprovision ジョブを積む。
- * すでに削除済み / 削除中なら何もしない。
- */
-async function enqueueDeprovisionJob(
-  admin: ReturnType<typeof createAdminClient>,
-  reservationId: string
-): Promise<string | null> {
-  const { data } = await admin
-    .from("reservations")
-    .select("id, plan_key, provision_status")
-    .eq("id", reservationId)
-    .maybeSingle();
-
-  const state = normalizeProvisionStatus(data?.provision_status);
-  const planKey = data?.plan_key as string | undefined;
-  if (!planKey || !isVmPlanKey(planKey)) return null;
-  if (state === null || state === "deprovisioned" || state === "deprovisioning") return null;
-
-  const { data: active } = await admin
-    .from("provisioning_jobs")
-    .select("id")
-    .eq("reservation_id", reservationId)
-    .eq("action", "deprovision")
-    .in("status", ["queued", "running"])
-    .limit(1);
-  if (active && active.length > 0) return active[0].id;
-
-  const { data: job, error } = await admin
-    .from("provisioning_jobs")
-    .insert({
-      reservation_id: reservationId,
-      action: "deprovision",
-      status: "queued",
-      run_at: new Date().toISOString(),
-    })
-    .select("id")
-    .maybeSingle();
-
-  if (error) {
-    if (error.code === "23505") return null;
-    throw new Error(error.message);
-  }
-
-  await admin
-    .from("reservations")
-    .update({ provision_status: "deprovisioning" })
-    .eq("id", reservationId);
-
-  return job?.id ?? null;
 }
 
 async function getUser() {
@@ -220,6 +131,7 @@ export async function PUT(
       const jobId = await enqueueProvisionJob(admin, id);
       console.log("[provision] enqueued (PUT)", id, jobId ?? "skipped");
     } else if ((body?.status ?? null) === "cancelled") {
+      await expireOpenCheckoutSession(admin, id);
       const jobId = await enqueueDeprovisionJob(admin, id);
       console.log("[deprovision] enqueued (PUT)", id, jobId ?? "skipped");
     }
@@ -291,6 +203,7 @@ export async function PATCH(
       const jobId = await enqueueProvisionJob(admin, id);
       console.log("[provision] enqueued (PATCH)", id, jobId ?? "skipped");
     } else if (status === "cancelled") {
+      await expireOpenCheckoutSession(admin, id);
       const jobId = await enqueueDeprovisionJob(admin, id);
       console.log("[deprovision] enqueued (PATCH)", id, jobId ?? "skipped");
     }

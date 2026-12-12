@@ -54,6 +54,32 @@ export type ReservationUiStrings = {
     monitorDesc: string;
     openMonitor: string;
   };
+  /** 予約詳細の決済（Stripe）。決済が有効な環境でのみ表示する。 */
+  payment: {
+    section: string;
+    status: {
+      unpaid: string;
+      paid: string;
+      refunded: string;
+      failed: string;
+    };
+    /** 入金額（税込） */
+    paidAmount: string;
+    paidAt: string;
+    pendingHint: string;
+    autoCancelNote: string;
+    failedHint: string;
+    refundedHint: string;
+    successNote: string;
+    cancelledNote: string;
+    pay: string;
+    paying: string;
+    payError: string;
+    receipt: string;
+    cancelPolicy: string;
+    cancelPolicyNoRefund: string;
+    secureNote: string;
+  };
   vm: {
     pollingError: string;
     notAssigned: string;
@@ -134,6 +160,25 @@ const jaUi: ReservationUiStrings = {
     monitorDesc: "ライブプレビュー / 視聴者数 / 配信時間を確認できます。",
     openMonitor: "モニターを開く",
   },
+  payment: {
+    section: "お支払い",
+    status: { unpaid: "未払い", paid: "お支払い済み", refunded: "返金済み", failed: "お支払い失敗" },
+    paidAmount: "¥{price} 入金",
+    paidAt: "{date} に入金",
+    pendingHint: "お支払いが完了すると予約が確定します。",
+    autoCancelNote: "未払いのまま{minutes}分経過すると自動でキャンセルされます。",
+    failedHint: "お支払いに失敗しました。もう一度お試しください。",
+    refundedHint: "この予約は返金済みです。",
+    successNote: "お支払いの反映には数秒かかる場合があります。",
+    cancelledNote: "決済はキャンセルされました。予約は保留中のままです。",
+    pay: "お支払いへ進む",
+    paying: "決済ページを準備中…",
+    payError: "決済ページを開けませんでした: {error}",
+    receipt: "領収書を見る",
+    cancelPolicy: "開始 {hours} 時間前までなら、キャンセル時に全額返金されます。",
+    cancelPolicyNoRefund: "開始 {hours} 時間前を過ぎたキャンセルは返金されません。",
+    secureNote: "決済は Stripe で安全に処理されます。カード情報は当サービスに保存されません。",
+  },
   vm: {
     pollingError: "状態取得エラー",
     notAssigned: "VM はまだ割り当てられていません。予約開始時刻に自動的に起動されます。",
@@ -166,6 +211,26 @@ const enUi: ReservationUiStrings = {
     monitorTitle: "Stream monitor",
     monitorDesc: "Check the live preview, viewer count and streaming time.",
     openMonitor: "Open monitor",
+  },
+  payment: {
+    section: "Payment",
+    status: { unpaid: "Unpaid", paid: "Paid", refunded: "Refunded", failed: "Payment failed" },
+    paidAmount: "¥{price} paid",
+    paidAt: "Paid on {date}",
+    pendingHint: "Your reservation is confirmed once the payment is complete.",
+    autoCancelNote: "Unpaid reservations are cancelled automatically after {minutes} minutes.",
+    failedHint: "The payment failed. Please try again.",
+    refundedHint: "This reservation has been refunded.",
+    successNote: "The payment can take a few seconds to be reflected here.",
+    cancelledNote: "The payment was cancelled. Your reservation is still pending.",
+    pay: "Proceed to payment",
+    paying: "Opening the payment page…",
+    payError: "Could not open the payment page: {error}",
+    receipt: "View receipt",
+    cancelPolicy: "Cancel up to {hours} hours before the start time for a full refund.",
+    cancelPolicyNoRefund: "Cancellations within {hours} hours of the start time are not refunded.",
+    secureNote:
+      "Payments are processed securely by Stripe. Card details are never stored by this service.",
   },
   vm: {
     pollingError: "Could not load the VM status",
@@ -201,6 +266,34 @@ const deUi: ReservationUiStrings = {
     monitorDesc: "Live-Vorschau, Zuschauerzahl und Streamdauer prüfen.",
     openMonitor: "Monitor öffnen",
   },
+  payment: {
+    section: "Zahlung",
+    status: {
+      unpaid: "Unbezahlt",
+      paid: "Bezahlt",
+      refunded: "Erstattet",
+      failed: "Zahlung fehlgeschlagen",
+    },
+    paidAmount: "¥{price} bezahlt",
+    paidAt: "Bezahlt am {date}",
+    pendingHint: "Ihre Reservierung wird bestätigt, sobald die Zahlung abgeschlossen ist.",
+    autoCancelNote:
+      "Unbezahlte Reservierungen werden nach {minutes} Minuten automatisch storniert.",
+    failedHint: "Die Zahlung ist fehlgeschlagen. Bitte versuchen Sie es erneut.",
+    refundedHint: "Diese Reservierung wurde erstattet.",
+    successNote: "Die Bestätigung der Zahlung kann einige Sekunden dauern.",
+    cancelledNote: "Die Zahlung wurde abgebrochen. Ihre Reservierung bleibt ausstehend.",
+    pay: "Zur Zahlung",
+    paying: "Zahlungsseite wird geöffnet…",
+    payError: "Die Zahlungsseite konnte nicht geöffnet werden: {error}",
+    receipt: "Beleg ansehen",
+    cancelPolicy:
+      "Bei einer Stornierung bis {hours} Stunden vor Beginn wird der volle Betrag erstattet.",
+    cancelPolicyNoRefund:
+      "Bei einer Stornierung weniger als {hours} Stunden vor Beginn erfolgt keine Erstattung.",
+    secureNote:
+      "Zahlungen werden sicher von Stripe verarbeitet. Kartendaten werden nicht bei diesem Dienst gespeichert.",
+  },
   vm: {
     pollingError: "VM-Status konnte nicht geladen werden",
     notAssigned:
@@ -234,6 +327,33 @@ const frUi: ReservationUiStrings = {
     monitorTitle: "Moniteur de diffusion",
     monitorDesc: "Affiche l'aperçu en direct, le nombre de spectateurs et la durée de diffusion.",
     openMonitor: "Ouvrir le moniteur",
+  },
+  payment: {
+    section: "Paiement",
+    status: {
+      unpaid: "Non payé",
+      paid: "Payé",
+      refunded: "Remboursé",
+      failed: "Paiement échoué",
+    },
+    paidAmount: "¥{price} payés",
+    paidAt: "Payé le {date}",
+    pendingHint: "Votre réservation sera confirmée dès que le paiement sera terminé.",
+    autoCancelNote:
+      "Les réservations non payées sont annulées automatiquement après {minutes} minutes.",
+    failedHint: "Le paiement a échoué. Veuillez réessayer.",
+    refundedHint: "Cette réservation a été remboursée.",
+    successNote: "La confirmation du paiement peut prendre quelques secondes.",
+    cancelledNote: "Le paiement a été annulé. Votre réservation reste en attente.",
+    pay: "Passer au paiement",
+    paying: "Ouverture de la page de paiement…",
+    payError: "Impossible d'ouvrir la page de paiement : {error}",
+    receipt: "Voir le reçu",
+    cancelPolicy: "Annulation jusqu'à {hours} heures avant le début : remboursement intégral.",
+    cancelPolicyNoRefund:
+      "Annulation moins de {hours} heures avant le début : aucun remboursement.",
+    secureNote:
+      "Les paiements sont traités en toute sécurité par Stripe. Les données de carte ne sont jamais stockées par ce service.",
   },
   vm: {
     pollingError: "Impossible de charger l'état de la VM",

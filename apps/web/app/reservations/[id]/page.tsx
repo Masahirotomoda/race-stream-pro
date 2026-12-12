@@ -4,7 +4,10 @@ import { cookies } from "next/headers";
 import { redirect, notFound } from "next/navigation";
 import CancelButton from "./CancelButton";
 import ConnectionInfoPanel from "./ConnectionInfoPanel";
-import { fieldLabels, normalizeLocale, uiText } from "@/app/lib/i18n/dict";
+import PayButton from "./PayButton";
+import { fieldLabels, fillTemplate, normalizeLocale, uiText } from "@/app/lib/i18n/dict";
+import { paymentsEnabled } from "@/app/lib/payments/config";
+import { REFUND_CUTOFF_HOURS } from "@/app/lib/payments/refund";
 
 export const dynamic = "force-dynamic";
 
@@ -33,10 +36,19 @@ const PLAN_COLOR: Record<string, string> = {
   srt_obs:  "#f59e0b",
 };
 
+const PAYMENT_COLORS: Record<string, { color: string; bg: string }> = {
+  unpaid:   { color: "#f59e0b", bg: "rgba(245,158,11,0.12)" },
+  paid:     { color: "#22c55e", bg: "rgba(34,197,94,0.12)" },
+  refunded: { color: "#9ca3af", bg: "rgba(156,163,175,0.12)" },
+  failed:   { color: "#ef4444", bg: "rgba(239,68,68,0.12)" },
+};
+
 export default async function ReservationDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams?: Promise<{ payment?: string }>;
 }) {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -68,6 +80,20 @@ export default async function ReservationDetailPage({
   const locale = normalizeLocale(profile?.locale);
   const ui = uiText(locale);
   const labels = fieldLabels(locale);
+
+  // 決済（Stripe）。PAYMENTS_ENABLED が未設定/false の環境では何も出さない。
+  const paymentsOn = paymentsEnabled();
+  const paymentStatus = ((r.payment_status as string | null) ?? "unpaid").toLowerCase();
+  const paymentColor = PAYMENT_COLORS[paymentStatus] ?? PAYMENT_COLORS.unpaid;
+  const paymentLabel =
+    (ui.payment.status as Record<string, string>)[paymentStatus] ?? paymentStatus;
+  // 過去に入金・返金があった予約は、決済を切った後も履歴として表示する
+  const showPayment = paymentsOn || paymentStatus !== "unpaid";
+  const canPay =
+    paymentsOn &&
+    r.status === "pending" &&
+    (paymentStatus === "unpaid" || paymentStatus === "failed");
+  const paymentQuery = (await searchParams)?.payment ?? null;
 
   const byKind = new Map<string, any>();
   (resources ?? []).forEach((x: any) => byKind.set(x.kind, x.data));
@@ -138,6 +164,9 @@ export default async function ReservationDetailPage({
               <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: planColor, border: `1px solid ${planColor}`, borderRadius: 4, padding: "3px 10px", letterSpacing: "0.05em" }}>{planName}</span>
                 <span style={{ fontSize: 13, fontWeight: 700, color: s.color, background: s.bg, border: `1px solid ${s.color}44`, borderRadius: 4, padding: "3px 10px" }}>{s.label}</span>
+                {showPayment && (
+                  <span style={{ fontSize: 13, fontWeight: 700, color: paymentColor.color, background: paymentColor.bg, border: `1px solid ${paymentColor.color}44`, borderRadius: 4, padding: "3px 10px" }}>{paymentLabel}</span>
+                )}
               </div>
             </div>
             <div style={{ textAlign: "center", background: "#1a1a1a", border: "1px solid #2a2a2a", borderRadius: 10, padding: "12px 16px", minWidth: 60 }}>
@@ -163,7 +192,91 @@ export default async function ReservationDetailPage({
           </table>
         </div>
 
-        
+        {/* お支払い */}
+        {showPayment && (
+          <div style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", marginBottom: 24 }}>
+            <div style={{ padding: "14px 28px", borderBottom: "1px solid #1e1e1e", fontSize: 13, fontWeight: 700, color: "hsl(var(--muted-foreground))", letterSpacing: "0.1em", textTransform: "uppercase" }}>
+              {ui.payment.section}
+            </div>
+            <div style={{ padding: "18px 28px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 12 }}>
+                <span style={{ fontSize: 13, fontWeight: 700, color: paymentColor.color, background: paymentColor.bg, border: `1px solid ${paymentColor.color}44`, borderRadius: 20, padding: "3px 12px" }}>
+                  {paymentLabel}
+                </span>
+                {paymentStatus === "paid" && r.amount_paid != null && (
+                  <span style={{ fontSize: 13, color: "hsl(var(--muted-foreground))" }}>
+                    {fillTemplate(ui.payment.paidAmount, { price: Number(r.amount_paid).toLocaleString(locale) })}
+                  </span>
+                )}
+              </div>
+
+              {paymentStatus === "paid" && r.paid_at && (
+                <div style={{ fontSize: 13, color: "hsl(var(--muted-foreground))", marginBottom: 10 }}>
+                  {fillTemplate(ui.payment.paidAt, { date: fmt(new Date(r.paid_at)) })}
+                </div>
+              )}
+
+              {paymentStatus === "unpaid" && (
+                <p style={{ margin: "0 0 12px", fontSize: 14, lineHeight: 1.6 }}>
+                  {ui.payment.pendingHint} {fillTemplate(ui.payment.autoCancelNote, { minutes: 30 })}
+                </p>
+              )}
+              {paymentStatus === "failed" && (
+                <p style={{ margin: "0 0 12px", fontSize: 14, lineHeight: 1.6, color: "#ef4444" }}>
+                  {ui.payment.failedHint}
+                </p>
+              )}
+              {paymentStatus === "refunded" && (
+                <p style={{ margin: "0 0 12px", fontSize: 14, lineHeight: 1.6 }}>{ui.payment.refundedHint}</p>
+              )}
+
+              {paymentQuery === "success" && paymentStatus !== "paid" && (
+                <p style={{ margin: "0 0 12px", fontSize: 13, color: "hsl(var(--muted-foreground))" }}>
+                  {ui.payment.successNote}
+                </p>
+              )}
+              {paymentQuery === "cancelled" && (
+                <p style={{ margin: "0 0 12px", fontSize: 13, color: "hsl(var(--muted-foreground))" }}>
+                  {ui.payment.cancelledNote}
+                </p>
+              )}
+
+              {canPay && (
+                <div style={{ marginBottom: 12 }}>
+                  <PayButton
+                    reservationId={r.id}
+                    labels={{
+                      pay: ui.payment.pay,
+                      paying: ui.payment.paying,
+                      pay_error: ui.payment.payError,
+                    }}
+                  />
+                </div>
+              )}
+
+              {paymentStatus === "paid" && r.stripe_receipt_url && (
+                <a
+                  href={r.stripe_receipt_url as string}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ display: "inline-block", fontSize: 13, color: "#60a5fa", marginBottom: 12 }}
+                >
+                  {ui.payment.receipt} →
+                </a>
+              )}
+
+              <div style={{ fontSize: 12, color: "hsl(var(--muted-foreground))", lineHeight: 1.6 }}>
+                {fillTemplate(
+                  paymentStatus === "paid" ? ui.payment.cancelPolicyNoRefund : ui.payment.cancelPolicy,
+                  { hours: REFUND_CUTOFF_HOURS }
+                )}
+                <br />
+                {ui.payment.secureNote}
+              </div>
+            </div>
+          </div>
+        )}
+
                 {/* 接続情報 */}
         <div style={{ background:"#111", border:"1px solid #222", borderRadius:12, overflow:"hidden", marginBottom:24 }}>
           <div style={{ padding:"14px 28px", borderBottom:"1px solid #1e1e1e", fontSize:13, fontWeight:700, color:"#999", letterSpacing:"0.08em", textTransform:"uppercase" }}>

@@ -67,6 +67,19 @@ docs/              運用手順書（Phase 1 の migration / IAM / デプロイ�
 `queued` / `provisioning` / `provisioned` / `deprovisioning` / `deprovisioned` / `failed`（+ null）。
 詳しい適用手順は `docs/phase1-vm-provisioning.md` を参照。
 
+### オンライン決済（Phase 3 / Stripe）
+
+`PAYMENTS_ENABLED=true` の環境だけ、予約作成後に Stripe Checkout で支払い、
+webhook の入金確認で予約を `confirmed` にする。未設定・false の環境は従来どおり
+管理者の手動確定だけで動く（既定オフ）。
+
+- 決済開始: `POST /api/payments/checkout`（金額は `reservations.total_price`、税込）
+- webhook: `POST /api/stripe/webhook`（署名検証 + `stripe_payment_events` で冪等）
+- 返金: 管理画面の予約詳細から全額返金。利用者キャンセルは開始 24 時間前まで自動返金
+- 未払いの放置: 30 分で cron が自動キャンセル
+
+適用順・環境変数・Stripe ダッシュボード設定は `docs/phase3-stripe-payments.md` を参照。
+
 ## ローカル起動
 
 前提: Node.js 20 以上、npm。
@@ -165,6 +178,11 @@ CI（`.github/workflows/ci.yml`）は PR と `main` への push で `npm ci` →
 | `TWITCH_CLIENT_ID` / `TWITCH_CLIENT_SECRET` | – | Twitch 連携 |
 | `TWITCH_DEFAULT_INGEST_SERVER` | – | Twitch の既定 ingest |
 | `NEXTAUTH_URL` | – | サインアウト時のリダイレクト先 |
+| `PAYMENTS_ENABLED` | – | `true` で Stripe 決済を有効化（未設定・false は手動確定運用） |
+| `STRIPE_SECRET_KEY` | – | Stripe の秘密鍵（決済有効時は必須。サーバー専用） |
+| `NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY` | – | Stripe の公開鍵（決済有効時は必須） |
+| `STRIPE_WEBHOOK_SECRET` | – | webhook の署名検証シークレット（決済有効時は必須） |
+| `PAYMENT_BASE_URL` | – | Checkout の戻り先 URL（未設定なら `NEXTAUTH_URL`） |
 
 ### vm-control（`apps/vm-control`）
 
