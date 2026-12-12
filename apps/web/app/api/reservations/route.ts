@@ -5,6 +5,7 @@ import { sendCreatedEmail } from "@/app/lib/email";
 import { buildSrtResource } from "@/app/lib/srt/resource";
 import { createAdminClient } from "@/app/lib/supabase/admin-client";
 import { isAdmin } from "@/app/lib/admin";
+import { billableBlocks, unitPrice } from "@/app/lib/pricing";
 import crypto from "node:crypto";
 
 export const runtime = "nodejs";
@@ -59,17 +60,44 @@ export async function POST(req: NextRequest) {
   const body = await req.json();
 
   // ---- beta_approved チェック ----
-  const adminForCheck = createAdminClient();
-  const { data: profile } = await adminForCheck
+  const admin = createAdminClient();
+  const { data: profile } = await admin
     .from("profiles")
     .select("beta_approved, locale")
     .eq("id", user.id)
     .single();
-  const isBetaApproved = profile?.beta_approved === true || isAdmin(user.email);
+  const isAdminUser = isAdmin(user.email);
+  const isBetaApproved = profile?.beta_approved === true || isAdminUser;
 
   const planKey = body.plan_key;
   const startIso = body.start_at; // UI側でISOにして送る想定
   const endIso = body.end_at;
+
+  // ---- 金額はサーバー側で確定する（クライアントの total_price は admin 以外は無視）----
+  const { data: plan, error: planErr } = await admin
+    .from("plans")
+    .select("key, name, price_per_15m, is_active")
+    .eq("key", planKey)
+    .maybeSingle();
+  if (planErr) return NextResponse.json({ error: planErr.message }, { status: 500 });
+  if (!plan || plan.is_active === false) {
+    return NextResponse.json({ error: "unknown_plan" }, { status: 400 });
+  }
+
+  const blocks = billableBlocks(startIso, endIso);
+  if (blocks === 0) {
+    return NextResponse.json({ error: "invalid_period" }, { status: 400 });
+  }
+  const unit = unitPrice(plan);
+  if (unit === null) {
+    return NextResponse.json({ error: "plan_price_missing" }, { status: 400 });
+  }
+
+  const requestedPrice = Number(body.total_price);
+  const totalPrice =
+    isAdminUser && Number.isFinite(requestedPrice) && requestedPrice >= 0
+      ? Math.round(requestedPrice)
+      : Math.round(unit * blocks);
 
   // ---- OBS枠の競合チェック（srt_obsのみ / pendingも枠消費 / 前後15分ブロック）----
   if (planKey === "srt_obs") {
@@ -81,7 +109,6 @@ export async function POST(req: NextRequest) {
     const rangeStart = new Date(start.getTime() - marginMin * 60 * 1000).toISOString();
     const rangeEnd = new Date(end.getTime() + marginMin * 60 * 1000).toISOString();
 
-    const admin = createAdminClient();
     const { count, error } = await admin
       .from("reservations")
       .select("id", { count: "exact", head: true })
@@ -113,7 +140,7 @@ export async function POST(req: NextRequest) {
       stream_url: body.stream_url ?? null,
       obs_scene: body.obs_scene ?? null,
       notes: body.notes ?? null,
-      total_price: body.total_price,
+      total_price: totalPrice,
       camera_count: body.camera_count ?? 1,
       status: "pending",
     })
@@ -128,7 +155,6 @@ export async function POST(req: NextRequest) {
   }
   try {
     if (!isBetaApproved) throw new Error("demo_skip");
-    const admin = createAdminClient();
     const maxIds = mustInt("SRT_MAX_IDS_PER_RESERVATION", 5);
     const host = process.env.SRT_PUBLIC_HOST ?? "localhost";
     const port = mustInt("SRT_PUBLIC_PORT", 20000);
@@ -164,20 +190,14 @@ export async function POST(req: NextRequest) {
   // ---- メール送信（beta_approvedのみ）----
   try {
     if (!isBetaApproved) throw new Error("demo_skip");
-    const { data: plan } = await supabase
-      .from("plans")
-      .select("name")
-      .eq("key", planKey)
-      .single();
-
     await sendCreatedEmail(
       user.email!,
       {
         name: body.name,
-        planName: plan?.name ?? planKey,
+        planName: plan.name ?? planKey,
         startAt: startIso,
         endAt: endIso,
-        totalPrice: body.total_price,
+        totalPrice,
         streamUrl: body.stream_url,
         obsScene: body.obs_scene,
         notes: body.notes,

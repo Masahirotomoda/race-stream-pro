@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import LogoutButton from "@/app/components/LogoutButton";
 import CalendarPicker from "@/app/components/CalendarPicker";
+import { calcPriceForMinutes } from "@/app/lib/pricing";
 
 type Plan = {
   key: string;
@@ -69,12 +70,6 @@ function formatLocalYmdHm(d: Date) {
   )}:${pad2(d.getMinutes())}`;
 }
 
-function calcPrice(plan: Plan | undefined, durationMin: number): number {
-  if (!plan || durationMin <= 0) return 0;
-  const blocks = Math.floor(durationMin / 15);
-  return blocks * plan.price_per_15m;
-}
-
 function calcDisabledStartTimes(slots: AvailabilitySlot[], durationMin: number, slotMin = 15) {
   const need = Math.max(1, Math.floor(durationMin / slotMin));
   const disabled: string[] = [];
@@ -135,7 +130,10 @@ export default function NewReservationPage() {
   const [disabledStartTimes, setDisabledStartTimes] = useState<string[]>([]);
 
   const selectedPlan = plans.find((p) => p.key === planKey);
-  const totalPrice = useMemo(() => calcPrice(selectedPlan, durationMin), [selectedPlan, durationMin]);
+  const totalPrice = useMemo(
+    () => calcPriceForMinutes(selectedPlan, durationMin),
+    [selectedPlan, durationMin]
+  );
 
   const dateParam = searchParams.get("date") ?? "";
   const selectedDate = (startVal ? startVal.split("T")[0] : "") || dateParam;

@@ -31,9 +31,6 @@ export async function getPlan(key: string): Promise<Plan | null> {
   return data;
 }
 
-/** 料金計算: 15分単価 × 15分ブロック数 */
-export function calcPrice(plan: Plan, startAt: Date, endAt: Date): number {
-  const ms = endAt.getTime() - startAt.getTime();
-  const blocks = Math.ceil(ms / (15 * 60 * 1000));
-  return plan.price_per_15m * blocks;
-}
+// 料金計算は app/lib/pricing.ts に一本化している（クライアントからも使うため）。
+// 既存の import 経路を壊さないよう、ここから再エクスポートする。
+export { calcPrice, blocksForMinutes, billableBlocks, unitPrice } from "./pricing";
