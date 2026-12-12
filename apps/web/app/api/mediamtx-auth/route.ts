@@ -7,6 +7,7 @@ import {
   type SrtLookupPort,
   type SrtPathIndexRow,
 } from "@/app/lib/srt/auth";
+import { checkSrtWindow, resolveSrtAllowMinutes } from "@/app/lib/srt/window";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,10 +21,6 @@ type MtxAuthBody = {
   protocol?: "srt" | string;
   query?: string;
 };
-
-function minutes(n: number) {
-  return n * 60 * 1000;
-}
 
 function mask(s: string, keep = 4) {
   if (!s) return "";
@@ -111,10 +108,13 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, message: "missing streamid/passphrase" }, { status: 401 });
   }
 
-  const allowBeforeMin = Number(process.env.SRT_ALLOW_BEFORE_MINUTES ?? "5");
-  const allowAfterMin = Number(
-    process.env.SRT_ALLOW_AFTER_MINUTES ?? process.env.OBS_BLOCK_MARGIN_MINUTES ?? "15"
-  );
+  // 環境変数が "15m" のような非数値だと、以前は比較が常に成立して全時間帯で
+  // 接続できてしまっていた（fail-open）。不正値は既定値に落とす。
+  const allow = resolveSrtAllowMinutes({
+    SRT_ALLOW_BEFORE_MINUTES: process.env.SRT_ALLOW_BEFORE_MINUTES,
+    SRT_ALLOW_AFTER_MINUTES: process.env.SRT_ALLOW_AFTER_MINUTES,
+    OBS_BLOCK_MARGIN_MINUTES: process.env.OBS_BLOCK_MARGIN_MINUTES,
+  });
 
   try {
     const admin = createAdminClient();
@@ -147,14 +147,18 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, message: `status=${rsv.status}` }, { status: 401 });
     }
 
-    const now = Date.now();
-    const start = new Date(rsv.start_at).getTime();
-    const end = new Date(rsv.end_at).getTime();
-    const windowStart = start - minutes(allowBeforeMin);
-    const windowEnd = end + minutes(allowAfterMin);
-
-    if (now < windowStart) return NextResponse.json({ ok: false, message: "too early" }, { status: 401 });
-    if (now > windowEnd) return NextResponse.json({ ok: false, message: "expired" }, { status: 401 });
+    const verdict = checkSrtWindow(rsv.start_at, rsv.end_at, allow, Date.now());
+    if (verdict === "too_early") {
+      return NextResponse.json({ ok: false, message: "too early" }, { status: 401 });
+    }
+    if (verdict === "expired") {
+      return NextResponse.json({ ok: false, message: "expired" }, { status: 401 });
+    }
+    if (verdict === "invalid_time") {
+      // 予約の時刻が壊れているときは通さない（以前は比較が false で通っていた）。
+      console.error("[mediamtx-auth] invalid reservation time", { reservationId: rsv.id });
+      return NextResponse.json({ ok: false, message: "server error" }, { status: 500 });
+    }
 
     return NextResponse.json({
       ok: true,
