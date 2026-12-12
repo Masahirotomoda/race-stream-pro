@@ -5,6 +5,7 @@ import LogoutButton from "@/app/components/LogoutButton";
 import { useRouter, useParams } from "next/navigation";
 import { createBrowserClient } from "@supabase/ssr";
 import CalendarPicker from "@/app/components/CalendarPicker";
+import { calcPrice } from "@/app/lib/pricing";
 
 type Plan = {
   key: string;
@@ -24,13 +25,6 @@ function toPickerValue(iso: string): string {
   const d = new Date(iso);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function calcPrice(plan: Plan | undefined, startVal: string, endVal: string): number {
-  if (!plan || !startVal || !endVal) return 0;
-  const diff = (new Date(endVal).getTime() - new Date(startVal).getTime()) / (15 * 60 * 1000);
-  if (diff <= 0) return 0;
-  return diff * plan.price_per_15m;
 }
 
 const PLAN_COLOR: Record<string, string> = {

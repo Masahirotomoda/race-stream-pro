@@ -7,6 +7,7 @@ import { createBrowserClient } from "@supabase/ssr";
 import CalendarPicker from "@/app/components/CalendarPicker";
 import { isVmPlanKey } from "@/app/lib/vm/plan";
 import { canDeleteVm, canRetryProvision } from "@/app/lib/vm/status-view";
+import RefundPanel from "./RefundPanel";
 
 type Plan = { key: string; name: string; price_per_15m: number };
 type Reservation = {
@@ -14,6 +15,10 @@ type Reservation = {
   start_at: string; end_at: string;
   stream_url?: string; obs_scene?: string; notes?: string;
   status: string; total_price: number; user_id: string;
+  payment_status?: string | null;
+  amount_paid?: number | null;
+  paid_at?: string | null;
+  stripe_receipt_url?: string | null;
 };
 
 function supabase() {
@@ -460,6 +465,20 @@ export default function AdminEditReservationPage() {
             </div>
           );
         })()}
+
+        {/* 決済・返金 */}
+        <div style={{ background: "#111", border: "1px solid #222", borderRadius: 12, overflow: "hidden", marginBottom: 16 }}>
+          <div style={{ padding: "14px 24px", borderBottom: "1px solid #1e1e1e", fontSize: 13, fontWeight: 700, color: "hsl(var(--muted-foreground))", letterSpacing: "0.08em", textTransform: "uppercase" }}>決済・返金</div>
+          <div style={{ padding: "20px 24px" }}>
+            <RefundPanel
+              reservationId={id}
+              paymentStatus={original?.payment_status ?? "unpaid"}
+              amountPaid={original?.amount_paid ?? null}
+              paidAt={original?.paid_at ?? null}
+              receiptUrl={original?.stripe_receipt_url ?? null}
+            />
+          </div>
+        </div>
 
         {/* 危険操作ゾーン：削除 */}
         <div style={{ background: "#111", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 12, overflow: "hidden" }}>

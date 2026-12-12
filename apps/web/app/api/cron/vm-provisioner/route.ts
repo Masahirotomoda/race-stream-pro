@@ -15,11 +15,15 @@ import {
   selectDeprovisionDue,
   type ReservationForVm,
 } from "@/app/lib/vm/scheduling";
+import { paymentsEnabled, unpaidSweepSince } from "@/app/lib/payments/config";
+import { UNPAID_TTL_MINUTES, selectUnpaidExpired } from "@/app/lib/payments/expiry";
+import { expireCheckoutSession, isCheckoutSessionPaid } from "@/app/lib/payments/stripe";
 
 /**
  * GET /api/cron/vm-provisioner
  * Cloud Scheduler から 5 分ごとに呼ばれる、払い出し・削除の唯一の実行経路。
  *
+ * 0. 未払いのまま 30 分たった予約を自動キャンセル（決済が有効な環境のみ）
  * 1. ロックが切れた running ジョブを queued に戻す
  * 2. queued ジョブを順に rsp-vm-control へ渡す
  * 3. 終了時刻を過ぎた / キャンセルされた予約の deprovision ジョブを積む
@@ -33,6 +37,7 @@ export const dynamic = "force-dynamic";
 const STALE_LOCK_MS = 15 * 60 * 1000;
 const MAX_JOBS_PER_RUN = 5;
 const MAX_DEPROVISIONS_PER_RUN = 20;
+const MAX_UNPAID_CANCELS_PER_RUN = 20;
 const RETRY_BACKOFF_MS = 5 * 60 * 1000;
 
 function maxAttempts(): number {
@@ -344,20 +349,105 @@ async function enqueueDueDeprovisions(
   return queued;
 }
 
+/**
+ * 未払いのまま 30 分たった予約を自動キャンセルする（決済が有効な環境のみ）。
+ *
+ * - 管理者が手動で確定した予約（status=confirmed）は対象外
+ * - カード決済に失敗したまま（payment_status=failed）の予約も未入金として対象にする
+ * - `UNPAID_SWEEP_SINCE` があれば、それより前に作られた予約は対象外
+ *   （決済を有効にした瞬間に既存の pending が一斉に消えるのを防ぐ）
+ * - 支払い済み・決済完了済みのセッションはキャンセルしない（入金と競合させない）
+ * - 予約 ID と現在の状態を条件に更新するので、同時実行でも 1 回しか成立しない
+ * - Stripe 側の Checkout Session が open なら期限切れにして、後からの支払いを止める
+ */
+async function cancelExpiredUnpaid(
+  sb: ReturnType<typeof createAdminClient>,
+  now: Date
+): Promise<number> {
+  if (!paymentsEnabled()) return 0;
+
+  const cutoff = new Date(now.getTime() - UNPAID_TTL_MINUTES * 60_000).toISOString();
+  const since = unpaidSweepSince();
+
+  let query = sb
+    .from("reservations")
+    .select("id,status,payment_status,created_at,stripe_checkout_session_id")
+    .eq("status", "pending")
+    .in("payment_status", ["unpaid", "failed"])
+    .lte("created_at", cutoff);
+  if (since) query = query.gte("created_at", since);
+
+  const { data, error } = await query.limit(MAX_UNPAID_CANCELS_PER_RUN);
+
+  if (error) {
+    console.error("[cron] failed to load unpaid reservations:", error.message);
+    return 0;
+  }
+
+  let cancelled = 0;
+
+  for (const row of selectUnpaidExpired(data ?? [], now)) {
+    // 入金と競合しないように、キャンセルする前にセッションの状態を見る
+    const sessionPaid = await isCheckoutSessionPaid(row.stripe_checkout_session_id);
+    if (sessionPaid === true) {
+      console.warn(
+        `[cron] skip auto-cancel (checkout session already paid): ${row.id}`
+      );
+      continue;
+    }
+    if (sessionPaid === null) {
+      // 確認できなかった。入金済みを消すより、次回（5 分後）に回すほうが安全
+      console.warn(`[cron] skip auto-cancel (cannot verify session): ${row.id}`);
+      continue;
+    }
+
+    const { data: updated, error: updErr } = await sb
+      .from("reservations")
+      .update({ status: "cancelled" })
+      .eq("id", row.id)
+      .eq("status", "pending")
+      .in("payment_status", ["unpaid", "failed"])
+      .select("id")
+      .maybeSingle();
+    if (updErr) {
+      console.error(`[cron] failed to cancel unpaid ${row.id}:`, updErr.message);
+      continue;
+    }
+    // 同時に webhook が入金を書いた等で条件が外れたら、何もせず次回に回す
+    if (!updated) continue;
+
+    cancelled += 1;
+    console.log(`[cron] unpaid reservation auto-cancelled: ${row.id}`);
+
+    // 自動キャンセル後に古い決済ページから支払われるのを防ぐ
+    await expireCheckoutSession(row.stripe_checkout_session_id);
+  }
+
+  return cancelled;
+}
+
 export async function GET(req: NextRequest) {
   if (!isAuthorized(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const sb = createAdminClient();
+  const now = new Date();
+
+  // 0. 未払いの自動キャンセル（VM の設定有無に関係なく実行する）
+  let expiredUnpaid = 0;
+  try {
+    expiredUnpaid = await cancelExpiredUnpaid(sb, now);
+  } catch (e) {
+    console.error("[cron] unpaid sweep failed:", errorMessage(e));
+  }
+
   if (!getVmControlUrl()) {
     return NextResponse.json(
-      { error: "VM_CONTROL_URL not configured" },
+      { error: "VM_CONTROL_URL not configured", expiredUnpaid },
       { status: 500 }
     );
   }
-
-  const sb = createAdminClient();
-  const now = new Date();
 
   const results: JobResult[] = [];
   let staleReset = 0;
@@ -417,6 +507,7 @@ export async function GET(req: NextRequest) {
     results,
     staleReset,
     deprovisionQueued,
+    expiredUnpaid,
     ts: now.toISOString(),
   });
 }
