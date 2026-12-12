@@ -84,6 +84,13 @@ export type BuildCheckoutArgs = {
   customerEmail?: string | null;
   locale?: string | null;
   now?: Date;
+  /**
+   * 支払い手段の構成（Stripe の `pmc_...`）。
+   * 未指定ならダッシュボードの Payment methods 設定に従う。
+   * 遅延決済（Konbini 等）は `checkout.session.async_payment_*` で拾うので、
+   * ここを指定しなくても入金の取りこぼしは起きない。
+   */
+  paymentMethodConfiguration?: string | null;
 };
 
 /**
@@ -103,8 +110,12 @@ export function buildCheckoutSessionParams(
 
   return {
     mode: "payment",
-    // 支払い手段は Stripe ダッシュボードの設定に従う（カードのみに絞るなら
-    // ダッシュボードの Payment methods でカード以外をオフにする）
+    // 支払い手段は Payment Method Configuration（指定があれば）かダッシュボード設定に従う。
+    // 遅延決済は completed が payment_status!=paid で届くため、
+    // webhook 側で `checkout.session.async_payment_succeeded/failed` も購読して拾う。
+    ...(args.paymentMethodConfiguration
+      ? { payment_method_configuration: args.paymentMethodConfiguration }
+      : {}),
     client_reference_id: args.reservation.id,
     ...(args.customerEmail ? { customer_email: args.customerEmail } : {}),
     line_items: [

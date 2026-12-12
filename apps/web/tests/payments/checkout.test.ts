@@ -97,6 +97,17 @@ describe("buildCheckoutSessionParams", () => {
     expect(item.price_data!.product_data!.name).toContain("Suzuka Round 3");
   });
 
+  it("leaves payment methods to the dashboard unless a configuration is given", () => {
+    expect(params.payment_method_configuration).toBeUndefined();
+    const pinned = buildCheckoutSessionParams({
+      reservation: reservation(),
+      baseUrl: "https://rsp.example.com",
+      paymentMethodConfiguration: "pmc_test_1",
+      now: NOW,
+    });
+    expect(pinned.payment_method_configuration).toBe("pmc_test_1");
+  });
+
   it("links the session back to the reservation", () => {
     expect(params.client_reference_id).toBe(reservation().id);
     expect(params.metadata).toEqual({ reservation_id: reservation().id });

@@ -47,6 +47,20 @@ export function paymentsEnabled(): boolean {
   });
 }
 
+/**
+ * 未払い自動キャンセルの対象にする「予約作成時刻の下限」（ISO）。
+ *
+ * 決済を有効にした瞬間に、それ以前から手動運用で `pending` のまま残っている予約が
+ * 一斉にキャンセルされるのを防ぐためのカットオーバー時刻。未設定なら下限なし（従来どおり）。
+ * 不正な値は未設定として扱う（うっかり全件キャンセルより安全側）。
+ */
+export function unpaidSweepSince(): string | null {
+  const raw = (process.env.UNPAID_SWEEP_SINCE ?? "").trim();
+  if (!raw) return null;
+  const time = new Date(raw).getTime();
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+}
+
 /** webhook 署名検証用のシークレット。未設定なら webhook は 503 を返す。 */
 export function stripeWebhookSecret(): string | null {
   const secret = (process.env.STRIPE_WEBHOOK_SECRET ?? "").trim();

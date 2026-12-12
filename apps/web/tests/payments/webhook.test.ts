@@ -3,6 +3,7 @@ import Stripe from "stripe";
 import {
   planPaymentEffect,
   processStripeEvent,
+  shouldReclaimStaleClaim,
   type ApplyResult,
   type WebhookStore,
 } from "../../app/lib/payments/webhook";
@@ -50,6 +51,7 @@ function paymentFailedEvent(eventId = "evt_failed_1"): Stripe.Event {
 type FakeStore = WebhookStore & {
   claims: string[];
   released: string[];
+  processed: string[];
   paid: Array<Parameters<WebhookStore["markPaid"]>[0]>;
   failed: Array<Parameters<WebhookStore["markFailed"]>[0]>;
   confirmed: string[];
@@ -61,6 +63,7 @@ function makeStore(overrides: Partial<WebhookStore> = {}): FakeStore {
   const store: FakeStore = {
     claims: [],
     released: [],
+    processed: [],
     paid: [],
     failed: [],
     confirmed: [],
@@ -74,6 +77,9 @@ function makeStore(overrides: Partial<WebhookStore> = {}): FakeStore {
     async releaseEvent(eventId) {
       store.released.push(eventId);
       claimed.delete(eventId);
+    },
+    async markProcessed(eventId) {
+      store.processed.push(eventId);
     },
     async markPaid(input): Promise<ApplyResult> {
       if (store.failOnce) {
@@ -266,5 +272,117 @@ describe("signature verification", () => {
 
   it("rejects a missing signature", () => {
     expect(() => stripe.webhooks.constructEvent(payload, "", WEBHOOK_SECRET)).toThrow();
+  });
+});
+
+describe("event claim recovery", () => {
+  it("reclaims a claim left unprocessed for over a minute", () => {
+    const now = new Date("2026-01-05T12:00:00.000Z");
+    expect(
+      shouldReclaimStaleClaim(
+        { status: "received", received_at: "2026-01-05T11:58:00.000Z" },
+        now
+      )
+    ).toBe(true);
+    // まだ処理中の可能性がある新しい claim は触らない
+    expect(
+      shouldReclaimStaleClaim(
+        { status: "received", received_at: "2026-01-05T11:59:30.000Z" },
+        now
+      )
+    ).toBe(false);
+  });
+
+  it("never re-applies a processed event, even when it is old", () => {
+    const now = new Date("2026-01-05T12:00:00.000Z");
+    expect(
+      shouldReclaimStaleClaim(
+        { status: "processed", received_at: "2026-01-05T10:00:00.000Z" },
+        now
+      )
+    ).toBe(false);
+  });
+
+  it("does not reclaim when the age is unknown", () => {
+    const now = new Date("2026-01-05T12:00:00.000Z");
+    expect(shouldReclaimStaleClaim({ status: "received", received_at: null }, now)).toBe(false);
+    expect(shouldReclaimStaleClaim(null, now)).toBe(false);
+  });
+
+  it("marks a processed event so a redelivery becomes a duplicate", async () => {
+    const store = makeStore();
+    const event = checkoutCompletedEvent();
+
+    expect((await processStripeEvent(event, store)).status).toBe("processed");
+    expect(store.processed).toEqual(["evt_checkout_1"]);
+
+    expect((await processStripeEvent(event, store)).status).toBe("duplicate");
+    expect(store.processed).toHaveLength(1);
+  });
+
+  it("marks ignored events processed too (so Stripe stops resending them)", async () => {
+    const store = makeStore();
+    const event = { ...checkoutCompletedEvent(), type: "invoice.created" } as Stripe.Event;
+    expect((await processStripeEvent(event, store)).status).toBe("ignored");
+    expect(store.processed).toEqual(["evt_checkout_1"]);
+  });
+
+  it("does not mark processed when applying fails", async () => {
+    const store = makeStore();
+    store.failOnce = true;
+    expect((await processStripeEvent(checkoutCompletedEvent(), store)).status).toBe("failed");
+    expect(store.processed).toEqual([]);
+  });
+
+  it("confirms again when the payment row was already marked paid (retry path)", async () => {
+    const store = makeStore({
+      async markPaid() {
+        return "already" as ApplyResult;
+      },
+    });
+    const result = await processStripeEvent(checkoutCompletedEvent(), store);
+    expect(result.status).toBe("processed");
+    expect(store.confirmed).toEqual(["res_1"]);
+  });
+});
+
+describe("delayed payment methods", () => {
+  it("treats checkout.session.async_payment_succeeded as paid", () => {
+    const event = {
+      ...checkoutCompletedEvent({ payment_status: "unpaid", amount_total: 1980 }),
+      id: "evt_async_1",
+      type: "checkout.session.async_payment_succeeded",
+    } as Stripe.Event;
+    expect(planPaymentEffect(event)).toEqual({
+      kind: "paid",
+      reservationId: "res_1",
+      paymentIntentId: "pi_test_1",
+      amountPaid: 1980,
+    });
+  });
+
+  it("maps checkout.session.async_payment_failed to a failed effect", () => {
+    const event = {
+      ...checkoutCompletedEvent({ payment_status: "unpaid" }),
+      id: "evt_async_2",
+      type: "checkout.session.async_payment_failed",
+    } as Stripe.Event;
+    expect(planPaymentEffect(event)).toEqual({
+      kind: "failed",
+      reservationId: "res_1",
+      paymentIntentId: "pi_test_1",
+    });
+  });
+
+  it("processes an async success end to end", async () => {
+    const store = makeStore();
+    const event = {
+      ...checkoutCompletedEvent(),
+      id: "evt_async_3",
+      type: "checkout.session.async_payment_succeeded",
+    } as Stripe.Event;
+    expect((await processStripeEvent(event, store)).status).toBe("processed");
+    expect(store.paid).toHaveLength(1);
+    expect(store.confirmed).toEqual(["res_1"]);
   });
 });

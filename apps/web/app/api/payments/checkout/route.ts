@@ -9,6 +9,7 @@ import {
   shouldReuseCheckoutSession,
   type CheckoutReservation,
 } from "@/app/lib/payments/checkout";
+import type Stripe from "stripe";
 import { getStripe } from "@/app/lib/payments/stripe";
 import { normalizeLocale } from "@/app/lib/i18n/dict";
 
@@ -27,6 +28,15 @@ async function createClient() {
       },
     }
   );
+}
+
+/** 同時実行に負けた（または DB 更新に失敗した）セッションを失効させる（ベストエフォート）。 */
+async function expireNewSession(stripe: Stripe, sessionId: string): Promise<void> {
+  try {
+    await stripe.checkout.sessions.expire(sessionId);
+  } catch (e) {
+    console.warn("[payments] failed to expire duplicate session:", sessionId, e instanceof Error ? e.message : e);
+  }
 }
 
 /**
@@ -105,13 +115,47 @@ export async function POST(req: NextRequest) {
       baseUrl: appBaseUrl(),
       customerEmail: user.email ?? null,
       locale: normalizeLocale(profile?.locale),
+      paymentMethodConfiguration: process.env.STRIPE_PAYMENT_METHOD_CONFIGURATION_ID ?? null,
     });
     const session = await stripe.checkout.sessions.create(params);
 
-    await admin
+    // 二重クリックで 2 本のセッションを作らない: まだ session が付いていない予約だけ更新する。
+    // 負けた側は自分が作ったセッションを失効させ、勝った側の URL を返す。
+    const { data: attached, error: attachErr } = await admin
       .from("reservations")
       .update({ stripe_checkout_session_id: session.id })
-      .eq("id", r.id);
+      .eq("id", r.id)
+      .is("stripe_checkout_session_id", null)
+      .select("id")
+      .maybeSingle();
+
+    if (attachErr) {
+      console.error("[payments] failed to attach checkout session:", attachErr.message);
+      await expireNewSession(stripe, session.id);
+      return NextResponse.json({ error: "session_attach_failed" }, { status: 500 });
+    }
+
+    if (!attached) {
+      // 別のリクエストが先にセッションを付けた（同時実行）。自分の分は使わない。
+      await expireNewSession(stripe, session.id);
+      const { data: winner } = await admin
+        .from("reservations")
+        .select("stripe_checkout_session_id")
+        .eq("id", r.id)
+        .maybeSingle();
+      const winnerId = winner?.stripe_checkout_session_id ?? null;
+      if (winnerId) {
+        try {
+          const existing = await stripe.checkout.sessions.retrieve(winnerId);
+          if (shouldReuseCheckoutSession({ status: existing.status, url: existing.url })) {
+            return NextResponse.json({ url: existing.url, reused: true });
+          }
+        } catch (e) {
+          console.warn("[payments] winner session lookup failed:", e instanceof Error ? e.message : e);
+        }
+      }
+      return NextResponse.json({ error: "checkout_in_progress" }, { status: 409 });
+    }
 
     if (!session.url) {
       return NextResponse.json({ error: "session_url_missing" }, { status: 502 });

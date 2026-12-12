@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   isUnpaidExpired,
   selectUnpaidExpired,
+  sessionBlocksAutoCancel,
   type UnpaidCandidate,
 } from "../../app/lib/payments/expiry";
 
@@ -33,8 +34,12 @@ describe("unpaid expiry", () => {
     expect(isUnpaidExpired(row({ status: "confirmed" }), NOW)).toBe(false);
   });
 
-  it("never touches paid, failed or refunded reservations", () => {
-    for (const payment_status of ["paid", "failed", "refunded"]) {
+  it("sweeps a reservation whose card payment failed (no money received)", () => {
+    expect(isUnpaidExpired(row({ payment_status: "failed" }), NOW)).toBe(true);
+  });
+
+  it("never touches paid or refunded reservations", () => {
+    for (const payment_status of ["paid", "refunded"]) {
       expect(isUnpaidExpired(row({ payment_status }), NOW)).toBe(false);
     }
   });
@@ -53,5 +58,15 @@ describe("unpaid expiry", () => {
       row({ id: "paid", payment_status: "paid", created_at: "2026-01-05T10:00:00.000Z" }),
     ];
     expect(selectUnpaidExpired(rows, NOW).map((r) => r.id)).toEqual(["old"]);
+  });
+});
+
+describe("checkout session guard", () => {
+  it("blocks auto-cancel when the session is paid or complete", () => {
+    expect(sessionBlocksAutoCancel({ status: "complete", payment_status: "unpaid" })).toBe(true);
+    expect(sessionBlocksAutoCancel({ status: "open", payment_status: "paid" })).toBe(true);
+    expect(sessionBlocksAutoCancel({ status: "open", payment_status: "unpaid" })).toBe(false);
+    expect(sessionBlocksAutoCancel({ status: "expired", payment_status: "unpaid" })).toBe(false);
+    expect(sessionBlocksAutoCancel(null)).toBe(false);
   });
 });
